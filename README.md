@@ -162,6 +162,8 @@ Inspects active authentication status, user email, token validity, and granted O
 | :--- | :--- | :--- |
 | `GWS_TIMEOUT_MS` | `60000` (60s) | Child process timeout before sending `SIGTERM` / `SIGKILL`. |
 | `GWS_MAX_BUFFER_SIZE` | `10485760` (10MB) | Maximum stdout/stderr buffer allocation before truncation. |
+| `GWS_MAX_REQUEST_SIZE` | `1048576` (1MB) | Maximum serialized command argument size before spawning a child. |
+| `GWS_MAX_CONCURRENT_PROCESSES` | `4` | Maximum concurrent `gws` child processes. |
 
 ---
 
