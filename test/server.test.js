@@ -202,6 +202,21 @@ describe("buildCommandArgs", () => {
         (err) =>
           err instanceof McpError && err.code === ErrorCode.InvalidParams,
       );
+      assert.throws(
+        () => buildCommandArgs("gws_command", {
+          service: "drive", resource: "files", method: "list", pageLimit: Infinity,
+        }),
+        (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams,
+      );
+    });
+
+    it("should reject malformed JSON strings instead of double-encoding them", () => {
+      assert.throws(
+        () => buildCommandArgs("gws_command", {
+          service: "drive", resource: "files", method: "create", body: "{bad",
+        }),
+        (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams,
+      );
     });
   });
 
@@ -285,6 +300,25 @@ describe("redactSensitiveInfo", () => {
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----";
     const redacted = redactSensitiveInfo(raw);
     assert.equal(redacted, "[REDACTED_PRIVATE_KEY]");
+  });
+
+  it("should redact generic sensitive JSON fields", () => {
+    const raw = JSON.stringify({ nested: { password: "secret", clientSecret: "also-secret" } });
+    const redacted = redactSensitiveInfo(raw);
+    assert.ok(!redacted.includes("secret"));
+    assert.ok(redacted.includes("[REDACTED_SENSITIVE_VALUE]"));
+  });
+
+  it("should redact OAuth JSON keys and raw authorization values", () => {
+    const raw = JSON.stringify({
+      oauth_token: "oauth-secret",
+      oauth2_token: "oauth2-secret",
+      authorization: "raw-auth-secret",
+    });
+    const redacted = redactSensitiveInfo(raw);
+    assert.ok(!redacted.includes("oauth-secret"));
+    assert.ok(!redacted.includes("oauth2-secret"));
+    assert.ok(!redacted.includes("raw-auth-secret"));
   });
 });
 
@@ -424,6 +458,15 @@ describe("runCommand", () => {
     );
   });
 
+  it("should cap output while the child is running", async () => {
+    const result = await runCommand("node", [
+      "-e",
+      "process.stdout.write('x'.repeat(100000))",
+    ], { maxBufferSize: 1024 });
+    assert.equal(result.stdoutTruncated, true);
+    assert.ok(Buffer.byteLength(result.stdout) < 2000);
+  });
+
   it("should give helpful error when executable is missing in PATH (ENOENT)", async () => {
     await assert.rejects(
       () => runCommand("non_existent_binary_xyz_12345", []),
@@ -441,5 +484,16 @@ describe("runCommand", () => {
         }),
       (err) => err.message.includes("timed out after 150ms"),
     );
+  });
+
+  it("should terminate descendants when the leader exits", async () => {
+    if (process.platform === "win32") return;
+    const { stdout } = await runCommand("node", [
+      "-e",
+      "const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); child.unref(); process.stdout.write(String(child.pid));",
+    ]);
+    const pid = Number(stdout);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
   });
 });

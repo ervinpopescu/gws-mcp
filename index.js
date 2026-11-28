@@ -7,14 +7,25 @@ import {
   ErrorCode,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
-const DEFAULT_TIMEOUT_MS = Number(process.env.GWS_TIMEOUT_MS) || 60000;
-const MAX_BUFFER_SIZE =
-  Number(process.env.GWS_MAX_BUFFER_SIZE) || 10 * 1024 * 1024; // 10MB
+function readSetting(name, fallback, { allowZero = false } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
+    throw new Error(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
+  }
+  return value;
+}
+
+const DEFAULT_TIMEOUT_MS = readSetting("GWS_TIMEOUT_MS", 60000, { allowZero: true });
+const MAX_BUFFER_SIZE = readSetting("GWS_MAX_BUFFER_SIZE", 10 * 1024 * 1024);
+const MAX_REQUEST_SIZE = readSetting("GWS_MAX_REQUEST_SIZE", 1024 * 1024);
+const MAX_CONCURRENT_PROCESSES = readSetting("GWS_MAX_CONCURRENT_PROCESSES", 4);
 const IDENTIFIER_REGEX = /^(?:\+[a-zA-Z0-9_-]+|[a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
 const ENDPOINT_REGEX =
   /^[a-zA-Z0-9]+(?:\.[a-zA-Z0-9_-]+)*(?:\+[a-zA-Z0-9_-]+)?$/;
@@ -58,8 +69,17 @@ export function redactSensitiveInfo(text) {
       .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_API_KEY]")
       // Bearer authorization tokens in header or JSON formats
       .replace(
-        /((?:Bearer\s+|"authorization":\s*"Bearer\s+))([a-zA-Z0-9_\-.~+/=]+)/gi,
+        /((?:Bearer\s+|"authorization"\s*:\s*"Bearer\s+))([a-zA-Z0-9_\-.~+/=]+)/gi,
         "$1[REDACTED_TOKEN]",
+      )
+      // Generic credential-bearing JSON fields (including raw authorization values).
+      .replace(
+        /("(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)"\s*:\s*)(\{[^{}]*\}|\[[^\[\]]*\])/gi,
+        (match, prefix, value) => value.includes("[REDACTED_") ? match : `${prefix}"[REDACTED_SENSITIVE_VALUE]"`,
+      )
+      .replace(
+        /("(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)"\s*:\s*)("(?:\\.|[^"\\])*"|[^,}\]\s]+)/gi,
+        (match, prefix, value) => value.includes("[REDACTED_") ? match : `${prefix}"[REDACTED_SENSITIVE_VALUE]"`,
       )
       // Private keys
       .replace(
@@ -152,48 +172,31 @@ export function buildCommandArgs(toolName, args = {}) {
     cmdArgs.push(method);
     cmdArgs.push("--format", "json");
 
-    if (params !== undefined && params !== null) {
-      if (typeof params === "string") {
-        try {
-          JSON.parse(params);
-          cmdArgs.push("--params", params);
-        } catch {
-          cmdArgs.push("--params", JSON.stringify(params));
-        }
-      } else if (typeof params === "object") {
-        cmdArgs.push("--params", JSON.stringify(params));
-      } else {
+    const addJsonObject = (name, value, flag) => {
+      const serialized = typeof value === "string" ? value : JSON.stringify(value);
+      try {
+        value = typeof value === "string" ? JSON.parse(value) : value;
+      } catch {
+        throw new McpError(ErrorCode.InvalidParams, `'${name}' must contain valid JSON.`);
+      }
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          "'params' must be an object or JSON string.",
+          `'${name}' must be an object or JSON string containing an object.`,
         );
       }
-    }
+      cmdArgs.push(flag, serialized);
+    };
 
-    if (body !== undefined && body !== null) {
-      if (typeof body === "string") {
-        try {
-          JSON.parse(body);
-          cmdArgs.push("--json", body);
-        } catch {
-          cmdArgs.push("--json", JSON.stringify(body));
-        }
-      } else if (typeof body === "object") {
-        cmdArgs.push("--json", JSON.stringify(body));
-      } else {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          "'body' must be an object or JSON string.",
-        );
-      }
-    }
+    if (params !== undefined && params !== null) addJsonObject("params", params, "--params");
+    if (body !== undefined && body !== null) addJsonObject("body", body, "--json");
 
     if (pageAll === true) {
       cmdArgs.push("--page-all");
     }
     if (pageLimit !== undefined && pageLimit !== null) {
       const limit = Number(pageLimit);
-      if (Number.isNaN(limit) || limit < 1) {
+      if (!Number.isFinite(limit) || limit < 1) {
         throw new McpError(
           ErrorCode.InvalidParams,
           "'pageLimit' must be a positive number.",
@@ -203,7 +206,7 @@ export function buildCommandArgs(toolName, args = {}) {
     }
     if (pageDelayMs !== undefined && pageDelayMs !== null) {
       const delay = Number(pageDelayMs);
-      if (Number.isNaN(delay) || delay < 0) {
+      if (!Number.isFinite(delay) || delay < 0) {
         throw new McpError(
           ErrorCode.InvalidParams,
           "'pageDelayMs' must be a non-negative number.",
@@ -267,25 +270,64 @@ export function buildCommandArgs(toolName, args = {}) {
   throw new McpError(ErrorCode.MethodNotFound, `Tool not found: ${toolName}`);
 }
 
+/** Active child processes are terminated before the server exits. */
+const activeProcesses = new Set();
+
+function validateRunSetting(name, value, { allowZero = false } = {}) {
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
+    throw new TypeError(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
+  }
+}
+
+function killProcessTree(proc, signal) {
+  try {
+    if (process.platform !== "win32" && proc.pid) {
+      process.kill(-proc.pid, signal);
+    } else if (process.platform === "win32" && proc.pid) {
+      // taskkill is built into Windows and can terminate the whole process tree.
+      spawnSync("taskkill", ["/pid", String(proc.pid), "/t", "/f"], { stdio: "ignore" });
+    } else {
+      proc.kill(signal);
+    }
+  } catch {}
+}
+
+function serializedArgSize(args) {
+  return Buffer.byteLength(JSON.stringify(args), "utf8");
+}
+
 /**
- * Spawns a CLI process with stream decoding, buffer bounds, and timeout management.
+ * Spawns a CLI process with stream decoding, byte bounds, and timeout management.
  *
  * @param {string} cmd
  * @param {string[]} args
  * @param {object} [options]
- * @returns {Promise<{ stdout: string, stderr: string }>}
+ * @returns {Promise<{ stdout: string, stderr: string, stdoutTruncated: boolean, stderrTruncated: boolean }>}
  */
 export const runCommand = async (cmd, args, options = {}) => {
-  const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
-  const maxBufferSize = options.maxBufferSize || MAX_BUFFER_SIZE;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBufferSize = options.maxBufferSize ?? MAX_BUFFER_SIZE;
+  validateRunSetting("timeoutMs", timeoutMs, { allowZero: true });
+  validateRunSetting("maxBufferSize", maxBufferSize);
+  if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
+    throw new TypeError("Command arguments must be an array of strings.");
+  }
+  if (serializedArgSize(args) > MAX_REQUEST_SIZE) {
+    throw new Error(`Command request exceeds maximum serialized size of ${MAX_REQUEST_SIZE} bytes.`);
+  }
+  if (activeProcesses.size >= MAX_CONCURRENT_PROCESSES) {
+    throw new Error(`Maximum concurrent subprocess limit (${MAX_CONCURRENT_PROCESSES}) reached.`);
+  }
 
   return new Promise((resolve, reject) => {
     let proc;
     try {
       proc = spawn(cmd, args, {
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
         env: { ...process.env, ...options.env },
       });
+      activeProcesses.add(proc);
     } catch (err) {
       return reject(err);
     }
@@ -294,110 +336,102 @@ export const runCommand = async (cmd, args, options = {}) => {
     const stderrDecoder = new StringDecoder("utf8");
     let stdout = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
     let settled = false;
+    let killTimer = null;
 
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            try {
-              proc.kill("SIGTERM");
-              const killTimer = setTimeout(() => {
-                try {
-                  proc.kill("SIGKILL");
-                } catch {}
-              }, 2000);
-              if (killTimer.unref) killTimer.unref();
-            } catch {}
-          }, timeoutMs)
-        : null;
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      killProcessTree(proc, "SIGTERM");
+      killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), 2000);
+      if (killTimer.unref) killTimer.unref();
+    }, timeoutMs) : null;
+    if (timer?.unref) timer.unref();
 
-    if (timer && timer.unref) {
-      timer.unref();
-    }
-
-    proc.stdout.on("data", (chunk) => {
-      if (stdout.length + chunk.length > maxBufferSize) {
-        if (!stdoutTruncated) {
-          stdout += stdoutDecoder.write(
-            chunk.subarray(0, Math.max(0, maxBufferSize - stdout.length)),
-          );
-          stdoutTruncated = true;
-        }
+    const appendChunk = (chunk, stream) => {
+      const isStdout = stream === "stdout";
+      const currentBytes = isStdout ? stdoutBytes : stderrBytes;
+      const remaining = Math.max(0, maxBufferSize - currentBytes);
+      const accepted = chunk.subarray(0, remaining);
+      if (isStdout) {
+        stdoutBytes += accepted.byteLength;
+        stdout += stdoutDecoder.write(accepted);
+        if (accepted.byteLength < chunk.byteLength) stdoutTruncated = true;
       } else {
-        stdout += stdoutDecoder.write(chunk);
+        stderrBytes += accepted.byteLength;
+        stderr += stderrDecoder.write(accepted);
+        if (accepted.byteLength < chunk.byteLength) stderrTruncated = true;
       }
-    });
-
-    proc.stderr.on("data", (chunk) => {
-      if (stderr.length + chunk.length > maxBufferSize) {
-        if (!stderrTruncated) {
-          stderr += stderrDecoder.write(
-            chunk.subarray(0, Math.max(0, maxBufferSize - stderr.length)),
-          );
-          stderrTruncated = true;
-        }
-      } else {
-        stderr += stderrDecoder.write(chunk);
-      }
-    });
+    };
+    proc.stdout.on("data", (chunk) => appendChunk(chunk, "stdout"));
+    proc.stderr.on("data", (chunk) => appendChunk(chunk, "stderr"));
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      activeProcesses.delete(proc);
     };
 
-    proc.on("close", (code, signal) => {
+    const finish = (code, signal) => {
       if (settled) return;
       settled = true;
       cleanup();
-
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
-
-      if (stdoutTruncated) {
-        stdout += "\n... [output truncated: exceeded maximum buffer size]";
-      }
-      if (stderrTruncated) {
-        stderr += "\n... [stderr truncated: exceeded maximum buffer size]";
-      }
+      if (stdoutTruncated) stdout += "\n... [output truncated: exceeded maximum buffer size]";
+      if (stderrTruncated) stderr += "\n... [stderr truncated: exceeded maximum buffer size]";
 
       if (timedOut) {
-        reject(
-          new Error(
-            `Command '${cmd} ${args.join(" ")}' timed out after ${timeoutMs}ms (terminated with SIGTERM/SIGKILL).`,
-          ),
-        );
+        reject(new Error(`Command '${cmd}' timed out after ${timeoutMs}ms (terminated with SIGTERM/SIGKILL).`));
       } else if (code === 0) {
-        resolve({ stdout, stderr });
+        resolve({ stdout, stderr, stdoutTruncated, stderrTruncated });
       } else {
         const exitDesc = signal ? `killed by signal ${signal}` : `code ${code}`;
-        const detail =
-          stderr.trim() || stdout.trim() || "No error output provided";
+        const detail = stderr.trim() || stdout.trim() || "No error output provided";
         reject(new Error(`Command failed with ${exitDesc}:\n${detail}`));
       }
-    });
+    };
+    proc.on("close", finish);
+    // Kill the process group even when the leader exits first.
+    proc.on("exit", () => killProcessTree(proc, "SIGTERM"));
 
     proc.on("error", (err) => {
       if (settled) return;
       settled = true;
       cleanup();
       if (err.code === "ENOENT") {
-        reject(
-          new Error(
-            `The '${cmd}' CLI executable was not found in PATH.\n` +
-              `Please ensure the Google Workspace CLI (gws) is installed and available in your PATH.\n` +
-              `See: https://github.com/googleworkspace/cli`,
-          ),
-        );
-      } else {
-        reject(err);
-      }
+        reject(new Error(`The '${cmd}' CLI executable was not found in PATH.\n` +
+          `Please ensure the Google Workspace CLI (gws) is installed and available in your PATH.\n` +
+          `See: https://github.com/googleworkspace/cli`));
+      } else reject(err);
     });
   });
 };
+
+export async function terminateActiveProcesses() {
+  const processes = [...activeProcesses];
+  await Promise.all(processes.map((proc) => new Promise((resolve) => {
+    let killTimer = null;
+    const done = () => {
+      if (killTimer) clearTimeout(killTimer);
+      proc.removeListener("close", done);
+      proc.removeListener("error", done);
+      proc.removeListener("exit", done);
+      resolve();
+    };
+    proc.once("close", done);
+    proc.once("error", done);
+    proc.once("exit", done);
+    killProcessTree(proc, "SIGTERM");
+    if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
+    killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), 2000);
+    if (killTimer.unref) killTimer.unref();
+  })));
+}
 
 /**
  * Creates and configures the MCP Server instance.
@@ -453,13 +487,12 @@ export function createServer(options = {}) {
                   "The method to call (e.g. 'list', 'get', 'create', 'update', 'delete').",
               },
               params: {
-                type: "object",
-                description: "URL/Query parameters as JSON object.",
+                anyOf: [{ type: "object" }, { type: "string" }],
+                description: "URL/query parameters as an object or a JSON string containing an object.",
               },
               body: {
-                type: "object",
-                description:
-                  "Request body as JSON object (for POST/PATCH/PUT).",
+                anyOf: [{ type: "object" }, { type: "string" }],
+                description: "Request body as an object or a JSON string containing an object (for POST/PATCH/PUT).",
               },
               pageAll: {
                 type: "boolean",
@@ -543,8 +576,27 @@ export function createServer(options = {}) {
 
     try {
       const cmdArgs = buildCommandArgs(name, args);
-      const { stdout, stderr } = await runner("gws", cmdArgs);
-      const rawText = stdout.trim() || stderr.trim() || "Success (no output)";
+      const result = await runner("gws", cmdArgs);
+      const { stdout = "", stderr = "", stdoutTruncated = false, stderrTruncated = false } = result;
+      const rawText = stdout.trim() || stderr.trim();
+      if (!rawText) {
+        throw new Error("Command completed successfully without JSON output.");
+      }
+      if (stdoutTruncated || stderrTruncated) {
+        return {
+          content: [{ type: "text", text: "Command output exceeded the maximum buffer size and was truncated." }],
+          isError: true,
+        };
+      }
+      try {
+        JSON.parse(rawText);
+      } catch {
+        try {
+          for (const line of rawText.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
+        } catch {
+          throw new Error("Command completed successfully but returned malformed JSON.");
+        }
+      }
       const resultText = redactSensitiveInfo(rawText);
       return {
         content: [
@@ -580,10 +632,14 @@ export async function startServer() {
   const server = createServer();
   const transport = new StdioServerTransport();
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try {
       await server.close();
     } catch {}
+    await terminateActiveProcesses();
     process.exit(0);
   };
 
