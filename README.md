@@ -197,6 +197,25 @@ npm test
 
 ---
 
+## Releasing
+
+Release Please uses Conventional Commits to open a version and changelog PR.
+It does not create tags, publish GitHub releases, or publish to npm.
+
+To activate it, enable **Allow GitHub Actions to create and approve pull
+requests** under repository **Settings > Actions > General**, then set the
+repository Actions variable `RELEASE_PLEASE_ENABLED` to `true`. Run the
+**Release Please** workflow on `main` or wait for the next push to `main`.
+If GitHub requires approval to run checks on the generated PR, approve the
+workflow runs and wait for checks to pass before merging.
+
+After merging the release PR, manually publish a GitHub release. Create a tag
+`v<version>` (for example, `v1.1.0`) at the merged release commit and verify it
+matches `package.json`. Publishing the GitHub release starts the existing
+**Publish to npm** workflow, which runs the tests before publishing.
+
+---
+
 ## License
 
 [GNU General Public License v3.0](LICENSE) © 2026 Ervin Popescu
