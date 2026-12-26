@@ -9,6 +9,7 @@ import {
   runCommand,
   redactSensitiveInfo,
 } from "../index.js";
+import { summarizeSamples } from "../bench/run.js";
 
 describe("buildCommandArgs", () => {
   describe("gws_command", () => {
@@ -544,6 +545,1161 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     await client.close();
     await server.close();
   });
+
+  it("should compact large results, expose raw via gws_result, and honor raw:true", async () => {
+    const rawDoc = JSON.stringify({
+      documentId: "doc1",
+      title: "Plan",
+      revisionId: "rev1",
+      documentStyle: { pageSize: { width: { magnitude: 612 } } },
+      body: {
+        content: [
+          {
+            paragraph: {
+              paragraphStyle: { namedStyleType: "HEADING_1" },
+              elements: [
+                {
+                  textRun: {
+                    content: "Heading\n",
+                    textStyle: { bold: true },
+                  },
+                },
+              ],
+            },
+          },
+          {
+            paragraph: {
+              elements: [
+                {
+                  textRun: {
+                    content: "See details\n",
+                    textStyle: { link: { url: "https://example.com/details" } },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    const server = createServer({ runner: async () => ({ stdout: rawDoc, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const compacted = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" } },
+    });
+    const text = compacted.content[0].text;
+    assert.ok(text.includes("[compacted; omitted:"));
+    assert.ok(text.includes("# Heading"));
+    assert.ok(text.includes("[See details](https://example.com/details)"));
+    assert.ok(!text.includes("pageSize"));
+
+    const match = text.match(/gws_result id="([^"]+)"/);
+    assert.ok(match, "expected gws_result id in notice");
+    const full = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 2000 } });
+    assert.ok(full.content[0].text.includes("documentStyle"));
+
+    const ptr = await client.callTool({ name: "gws_result", arguments: { id: match[1], pointer: "title" } });
+    assert.ok(ptr.content[0].text.endsWith("Plan"));
+
+    const missing = await client.callTool({ name: "gws_result", arguments: { id: "r_999" } });
+    assert.equal(missing.isError, true);
+    assert.ok(missing.content[0].text.includes("raw:true"));
+
+    const rawRes = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" }, raw: true },
+    });
+    assert.ok(rawRes.content[0].text.includes("documentStyle"));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should add actionable hints to common errors", async () => {
+    const server = createServer({
+      runner: async () => {
+        throw new Error("'valueInputOption' is required but not specified");
+      },
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: {
+        service: "sheets",
+        resource: "spreadsheets",
+        subResource: "values",
+        method: "update",
+        params: { spreadsheetId: "s", range: "A1" },
+      },
+    });
+    assert.equal(res.isError, true);
+    assert.ok(res.content[0].text.includes("USER_ENTERED"));
+    assert.ok(res.content[0].text.includes("RAW"));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should batch array params in a single gws_command call", async () => {
+    const seen = [];
+    const server = createServer({
+      runner: async (_cmd, args) => {
+        seen.push(args);
+        const p = JSON.parse(args[args.indexOf("--params") + 1]);
+        return { stdout: JSON.stringify({ id: p.id, labelIds: ["DONE"] }), stderr: "" };
+      },
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: {
+        service: "gmail",
+        resource: "users",
+        subResource: "messages",
+        method: "modify",
+        params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
+        body: { removeLabelIds: ["INBOX"] },
+      },
+    });
+    assert.equal(res.isError, false);
+    assert.equal(seen.length, 3);
+    assert.ok(res.content[0].text.includes("[batch 3 calls"));
+    assert.ok(res.content[0].text.includes("m1"));
+    assert.ok(res.content[0].text.includes("m3"));
+
+    await assert.rejects(() =>
+      client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "modify", params: [] },
+      }),
+    );
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should reject dryRun for helpers that ignore --dry-run", () => {
+    for (const [service, method] of [
+      ["workflow", "+email-to-task"],
+      ["workflow", "+file-announce"],
+      ["calendar", "+agenda"],
+    ]) {
+      assert.throws(
+        () => buildCommandArgs("gws_command", { service, method, dryRun: true }),
+        (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams && err.message.includes("dryRun"),
+      );
+    }
+    const args = buildCommandArgs("gws_command", {
+      service: "gmail",
+      method: "+send",
+      params: { to: "a@example.com", subject: "s", body: "b" },
+      dryRun: true,
+    });
+    assert.ok(args.includes("--dry-run"));
+  });
+
+  it("should reject sanitize for helpers other than gmail +watch", () => {
+    const template = "projects/p/locations/l/templates/t";
+    for (const [service, method] of [
+      ["gmail", "+send"],
+      ["gmail", "+triage"],
+      ["calendar", "+insert"],
+    ]) {
+      assert.throws(
+        () => buildCommandArgs("gws_command", { service, method, sanitize: template }),
+        (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams && err.message.includes("sanitize"),
+      );
+    }
+    const watchArgs = buildCommandArgs("gws_command", {
+      service: "gmail",
+      method: "+watch",
+      sanitize: template,
+    });
+    assert.ok(watchArgs.includes("--sanitize"));
+  });
+
+  it("should preserve valid JSON when redacting nested credential objects", () => {
+    const raw = JSON.stringify({
+      ok: true,
+      credentials: { nested: { token: "super-secret", list: [1, 2] } },
+      nested: { secret: "another-secret" },
+    });
+    const redacted = redactSensitiveInfo(raw);
+    const parsed = JSON.parse(redacted);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.credentials, "[REDACTED_SENSITIVE_VALUE]");
+    assert.equal(parsed.nested.secret, "[REDACTED_SENSITIVE_VALUE]");
+    assert.ok(!redacted.includes("super-secret"));
+    assert.ok(!redacted.includes("another-secret"));
+  });
+
+  it("should preserve _sanitization diagnostics and stderr warnings in compacted output", async () => {
+    const cal = JSON.stringify({
+      kind: "calendar#events",
+      etag: '"123"',
+      _sanitization: { filterMatchState: "MATCH_FOUND" },
+      items: Array.from({ length: 12 }, (_, i) => ({
+        id: `ev${i}`,
+        summary: `Event ${i} with extra metadata to force compaction`,
+        start: { dateTime: "2026-12-14T10:00:00Z" },
+        end: { dateTime: "2026-12-14T11:00:00Z" },
+        htmlLink: "https://calendar.example.com/event/very/long/link/path",
+        conferenceData: { conferenceId: "abc-def-ghi", notes: "metadata" },
+      })),
+    });
+    const server = createServer({
+      runner: async () => ({
+        stdout: cal,
+        stderr: "Model Armor: prompt injection detected (filterMatchState: MATCH_FOUND)\n",
+      }),
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "calendar", resource: "events", method: "list", params: { calendarId: "primary" } },
+    });
+    const text = res.content[0].text;
+    assert.ok(text.includes("MATCH_FOUND"));
+    assert.ok(text.includes("[stderr]"));
+    assert.ok(text.includes("_sanitization"));
+    assert.ok(text.includes("[compacted; omitted:"));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should validate entire batch before spawning and report partial failures clearly", async () => {
+    let calls = 0;
+    const server = createServer({
+      runner: async () => {
+        calls += 1;
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    await assert.rejects(
+      () =>
+        client.callTool({
+          name: "gws_command",
+          arguments: {
+            service: "drive",
+            resource: "files",
+            method: "delete",
+            params: [{ fileId: "a" }, { fileId: "b" }, { fileId: "c" }, "{bad-json", { fileId: "d" }],
+          },
+        }),
+      (err) => err.message.includes("Batch item 3"),
+    );
+    assert.equal(calls, 0);
+
+    let runCount = 0;
+    const partialServer = createServer({
+      runner: async (_cmd, args) => {
+        runCount += 1;
+        const p = JSON.parse(args[args.indexOf("--params") + 1]);
+        if (p.id === "m2") throw new Error("API 404 notFound");
+        return { stdout: JSON.stringify({ id: p.id }), stderr: "" };
+      },
+    });
+    const partialClient = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [pct, pst] = InMemoryTransport.createLinkedPair();
+    await Promise.all([partialServer.connect(pst), partialClient.connect(pct)]);
+
+    const partial = await partialClient.callTool({
+      name: "gws_command",
+      arguments: {
+        service: "gmail",
+        resource: "users",
+        subResource: "messages",
+        method: "modify",
+        params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
+        body: { removeLabelIds: ["INBOX"] },
+      },
+    });
+    assert.equal(runCount, 3);
+    assert.equal(partial.isError, true);
+    assert.ok(partial.content[0].text.includes("2 ok, 1 failed"));
+    assert.ok(partial.content[0].text.includes("[item 1] ERROR:"));
+
+    await partialClient.close();
+    await partialServer.close();
+    await client.close();
+    await server.close();
+  });
+
+  it("should cap aggregate batch output before buffering past cache limit", async () => {
+    const big = JSON.stringify({ payload: "x".repeat(4 * 1024 * 1024) });
+    const server = createServer({
+      runner: async () => ({ stdout: big, stderr: "" }),
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: {
+        service: "drive",
+        resource: "files",
+        method: "get",
+        params: [{ fileId: "f1" }, { fileId: "f2" }, { fileId: "f3" }],
+      },
+    });
+    const text = res.content[0].text;
+    assert.ok(text.includes("output capped at"));
+    assert.ok(text.includes("omitted: aggregate batch output exceeded"));
+    assert.ok(!text.includes("gws_result id="));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should treat exit 0 with empty stdout and stderr warning as success", async () => {
+    const server = createServer({
+      runner: async () => ({ stdout: "", stderr: "Warning: no matching messages found\n" }),
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const okRes = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "gmail", method: "+triage", params: { query: "from:nobody" } },
+    });
+    assert.equal(okRes.isError, undefined);
+    assert.ok(okRes.content[0].text.includes("[stderr]"));
+    assert.ok(okRes.content[0].text.includes("no matching messages"));
+    assert.ok(okRes.content[0].text.includes('{"ok":true}'));
+
+    const badServer = createServer({
+      runner: async () => ({ stdout: '{"partial":', stderr: "" }),
+    });
+    const badClient = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [bct, bst] = InMemoryTransport.createLinkedPair();
+    await Promise.all([badServer.connect(bst), badClient.connect(bct)]);
+    const badRes = await badClient.callTool({
+      name: "gws_command",
+      arguments: { service: "gmail", method: "+triage", params: { query: "x" } },
+    });
+    assert.equal(badRes.isError, true);
+    assert.ok(badRes.content[0].text.includes("malformed JSON"));
+
+    await badClient.close();
+    await badServer.close();
+    await client.close();
+    await server.close();
+  });
+
+  it("should redact base64url mail bodies in both compact output and gws_result", async () => {
+    const secret = "tok_super_secret_mail_bearer_12345";
+    const encoded = Buffer.from(`Hello, use Bearer ${secret} to verify.`, "utf8").toString("base64url");
+    const mail = JSON.stringify({
+      id: "m1",
+      threadId: "t1",
+      historyId: "99999",
+      sizeEstimate: 5000,
+      payload: {
+        mimeType: "multipart/mixed",
+        headers: [
+          { name: "From", value: "a@example.com" },
+          { name: "X-Noise", value: "z".repeat(400) },
+        ],
+        parts: [
+          { mimeType: "text/plain", body: { data: encoded } },
+          { mimeType: "application/pdf", filename: "doc.pdf", body: { size: 42, attachmentId: "att-99" } },
+        ],
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" } },
+    });
+    const text = res.content[0].text;
+    assert.ok(!text.includes(secret));
+    assert.ok(text.includes("Bearer [REDACTED_TOKEN]"));
+    assert.ok(text.includes('"attachmentId":"att-99"'));
+
+    const match = text.match(/gws_result id="([^"]+)"/);
+    assert.ok(match);
+    const raw = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 4000 } });
+    assert.ok(!raw.content[0].text.includes(encoded));
+    assert.ok(!raw.content[0].text.includes(secret));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should preserve HTML href links and handle > inside quoted attributes", async () => {
+    const html = '<p title="a > b">Read <a href="https://example.com/guide?a=1&amp;b=2">the guide</a> now.</p><script>alert(1)</script><STYLE>body{}</STYLE>';
+    const encoded = Buffer.from(html, "utf8").toString("base64url");
+    const mail = JSON.stringify({
+      id: "m2",
+      payload: {
+        mimeType: "text/html",
+        headers: [
+          { name: "Subject", value: "Guide" },
+          { name: "X-Pad", value: "p".repeat(300) },
+        ],
+        body: { data: encoded },
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m2" } },
+    });
+    const text = res.content[0].text;
+    assert.ok(text.includes("the guide (https://example.com/guide?a=1&amp;b=2)"));
+    assert.ok(text.includes("now."));
+    assert.ok(!text.includes("alert(1)"));
+    assert.ok(!text.includes("body{}"));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should keep fallback omissions explicit, preserve Sheets newlines/majorDimension, and handle deep JSON", async () => {
+    // 1) Small response with etag/empty array stays intact rather than dropping silently
+    const small = JSON.stringify({ etag: '"abc"', items: [], name: "x" });
+    const s1 = createServer({ runner: async () => ({ stdout: small, stderr: "" }) });
+    const c1 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct1, st1] = InMemoryTransport.createLinkedPair();
+    await Promise.all([s1.connect(st1), c1.connect(ct1)]);
+    const smallRes = await c1.callTool({
+      name: "gws_command",
+      arguments: { service: "drive", resource: "about", method: "get" },
+    });
+    assert.ok(smallRes.content[0].text.includes('"etag"'));
+    assert.ok(smallRes.content[0].text.includes('"items":[]'));
+    await c1.close();
+    await s1.close();
+
+    // 2) Larger fallback response with noise emits explicit omission notice + gws_result id
+    const noisy = JSON.stringify({
+      etag: '"big"',
+      empty: [],
+      rows: Array.from({ length: 20 }, (_, i) => ({ id: i, kind: "item", etag: `"e${i}"`, nothing: null, list: [] })),
+    });
+    const s2 = createServer({ runner: async () => ({ stdout: noisy, stderr: "" }) });
+    const c2 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct2, st2] = InMemoryTransport.createLinkedPair();
+    await Promise.all([s2.connect(st2), c2.connect(ct2)]);
+    const noisyRes = await c2.callTool({
+      name: "gws_command",
+      arguments: { service: "custom", resource: "items", method: "list" },
+    });
+    assert.ok(noisyRes.content[0].text.includes("[compacted; omitted:"));
+    assert.ok(noisyRes.content[0].text.includes('gws_result id="'));
+    await c2.close();
+    await s2.close();
+
+    // 3) Sheets preserves embedded newlines and majorDimension: COLUMNS
+    const sheet = JSON.stringify(
+      {
+        range: "Sheet1!A1:B2",
+        majorDimension: "COLUMNS",
+        values: Array.from({ length: 20 }, (_, i) => [`First\nSecond ${i}`, `Col\t${i}`]),
+      },
+      null,
+      2,
+    );
+    const s3 = createServer({ runner: async () => ({ stdout: sheet, stderr: "" }) });
+    const c3 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct3, st3] = InMemoryTransport.createLinkedPair();
+    await Promise.all([s3.connect(st3), c3.connect(ct3)]);
+    const sheetRes = await c3.callTool({
+      name: "gws_command",
+      arguments: { service: "sheets", resource: "spreadsheets", subResource: "values", method: "get", params: { spreadsheetId: "s", range: "A1:B2" } },
+    });
+    assert.ok(sheetRes.content[0].text.includes("First\\nSecond 0"));
+    assert.ok(sheetRes.content[0].text.includes('"majorDimension":"COLUMNS"'));
+    await c3.close();
+    await s3.close();
+
+    // 4) Deeply nested JSON does not stack-overflow
+    let deep = '{"leaf":1}';
+    for (let i = 0; i < 1500; i += 1) deep = `{"a":${deep}}`;
+    const s4 = createServer({ runner: async () => ({ stdout: deep, stderr: "" }) });
+    const c4 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct4, st4] = InMemoryTransport.createLinkedPair();
+    await Promise.all([s4.connect(st4), c4.connect(ct4)]);
+    const deepRes = await c4.callTool({
+      name: "gws_command",
+      arguments: { service: "custom", resource: "deep", method: "get" },
+    });
+    assert.equal(deepRes.isError, undefined);
+    assert.ok(deepRes.content[0].text.includes('"leaf":1'));
+    await c4.close();
+    await s4.close();
+  });
+
+  it("should validate gws_result pointers (own props + RFC 6901) and offset/limit", async () => {
+    const payload = JSON.stringify({
+      "a/b": { "c~d": "found-value" },
+      pad: "z".repeat(400),
+      etag: '"v1"',
+      kind: "custom#obj",
+      empty: [],
+      extra: Array.from({ length: 10 }, (_, i) => ({ id: i, kind: "x", nothing: null })),
+    });
+    const server = createServer({ runner: async () => ({ stdout: payload, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({
+      name: "gws_command",
+      arguments: { service: "custom", resource: "obj", method: "get" },
+    });
+    const match = res.content[0].text.match(/gws_result id="([^"]+)"/);
+    assert.ok(match);
+    const id = match[1];
+
+    const unescaped = await client.callTool({ name: "gws_result", arguments: { id, pointer: "/a~1b/c~0d" } });
+    assert.equal(unescaped.isError, undefined);
+    assert.ok(unescaped.content[0].text.endsWith("found-value"));
+
+    const proto = await client.callTool({ name: "gws_result", arguments: { id, pointer: "constructor/name" } });
+    assert.equal(proto.isError, true);
+
+    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, pointer: "a~2b" } }));
+    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, offset: -1 } }));
+    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 0 } }));
+    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 20 * 1024 * 1024 } }));
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should redact synthetic credentials across all output modes (table test)", async () => {
+    const bearerTok = "tok_table_bearer_98765";
+    const keyTok = "ya29.fake_key_secret_999";
+    const nestedSecret = "nested_cred_secret_444";
+    const mimeTok = "tok_mime_body_55555";
+    const mimeEncoded = Buffer.from(`Verify with Bearer ${mimeTok}`, "utf8").toString("base64url");
+
+    const singleMail = JSON.stringify({
+      id: "m1",
+      threadId: "t1",
+      historyId: "99999",
+      sizeEstimate: 5000,
+      [keyTok]: "exposed-key-entry",
+      credentials: { nested: { token: nestedSecret } },
+      _sanitization: { note: `Bearer ${bearerTok}`, credentials: { nested: { token: nestedSecret } } },
+      payload: {
+        mimeType: "multipart/mixed",
+        headers: [
+          { name: "From", value: "a@example.com" },
+          { name: "Subject", value: `Auth Bearer ${bearerTok}` },
+          { name: "X-Pad", value: "p".repeat(400) },
+        ],
+        parts: [
+          { mimeType: "text/plain", body: { data: mimeEncoded } },
+          { filename: `invoice Bearer ${bearerTok}.pdf`, mimeType: "application/pdf", body: { size: 120, attachmentId: "att1" } },
+        ],
+      },
+    });
+
+    const ndjsonWatch = [
+      JSON.stringify({ id: "w1", [keyTok]: "k1", payload: { mimeType: "text/plain", body: { data: mimeEncoded } } }),
+      JSON.stringify({ id: "w2", credentials: { deep: { secret: nestedSecret } }, payload: { mimeType: "text/plain", body: { data: mimeEncoded } } }),
+    ].join("\n");
+
+    const prefixedErr = `Command failed with code 1:\nerror[api]: ${JSON.stringify({
+      error: `Bearer ${bearerTok}`,
+      [keyTok]: "leak",
+      credentials: { nested: { token: nestedSecret } },
+    })}`;
+
+    const cases = [
+      {
+        label: "compact single gmail",
+        runner: async () => ({ stdout: singleMail, stderr: "" }),
+        tool: "gws_command",
+        args: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" } },
+        expectResultId: true,
+      },
+      {
+        label: "raw single gmail",
+        runner: async () => ({ stdout: singleMail, stderr: "" }),
+        tool: "gws_command",
+        args: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" }, raw: true },
+      },
+      {
+        label: "batch gmail",
+        runner: async () => ({ stdout: singleMail, stderr: "" }),
+        tool: "gws_command",
+        args: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: [{ userId: "me", id: "m1" }, { userId: "me", id: "m2" }] },
+        expectResultId: true,
+      },
+      {
+        label: "NDJSON gmail +watch raw",
+        runner: async () => ({ stdout: ndjsonWatch, stderr: "" }),
+        tool: "gws_command",
+        args: { service: "gmail", method: "+watch", raw: true },
+      },
+      {
+        label: "NDJSON gmail +watch compact",
+        runner: async () => ({ stdout: ndjsonWatch, stderr: "" }),
+        tool: "gws_command",
+        args: { service: "gmail", method: "+watch" },
+      },
+      {
+        label: "prefixed CLI error",
+        runner: async () => { throw new Error(prefixedErr); },
+        tool: "gws_command",
+        args: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" } },
+        expectError: true,
+      },
+    ];
+
+    const failures = [];
+    for (const c of cases) {
+      const server = createServer({ runner: c.runner });
+      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      try {
+        const res = await client.callTool({ name: c.tool, arguments: c.args });
+        const text = res.content[0].text;
+        assert.equal(Boolean(res.isError), Boolean(c.expectError), c.label);
+
+        for (const forbidden of [bearerTok, keyTok, nestedSecret, mimeTok, mimeEncoded]) {
+          if (text.includes(forbidden)) failures.push(`${c.label} leaked ${forbidden}`);
+        }
+
+        if (c.expectResultId) {
+          const match = text.match(/gws_result id="([^"]+)"/);
+          assert.ok(match, `${c.label} missing gws_result id`);
+          const rawRes = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 20000 } });
+          const rawText = rawRes.content[0].text;
+          for (const forbidden of [bearerTok, keyTok, nestedSecret, mimeTok, mimeEncoded]) {
+            if (rawText.includes(forbidden)) failures.push(`${c.label} gws_result leaked ${forbidden}`);
+          }
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
+  it("should preserve nested Docs table cell order", async () => {
+    const para = (text) => ({ paragraph: { elements: [{ textRun: { content: `${text}\n` } }] } });
+    const cell = (...content) => ({ content });
+    const table = (rows) => ({ table: { tableRows: rows.map((tableCells) => ({ tableCells })) } });
+    const doc = JSON.stringify({
+      documentId: "doc-table",
+      title: "Tables",
+      revisionId: "r1",
+      documentStyle: { pageSize: { width: { magnitude: 612 } }, marginTop: { magnitude: 72 }, extra: "z".repeat(400) },
+      body: {
+        content: [
+          table([
+            [
+              cell(
+                para("BEFORE"),
+                table([
+                  [cell(para("FIRST")), cell(para("SECOND"))],
+                  [cell(para("THIRD")), cell(para("FOURTH"), table([[cell(para("DEEP_A")), cell(para("DEEP_B"))]]))],
+                ]),
+                para("AFTER"),
+              ),
+              cell(para("OUTER_TWO")),
+            ],
+          ]),
+        ],
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: doc, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-table" } },
+      });
+      const text = res.content[0].text;
+      const expected = ["BEFORE", "FIRST", "SECOND", "THIRD", "FOURTH", "DEEP_A", "DEEP_B", "AFTER", "OUTER_TWO"];
+      const positions = expected.map((token) => text.indexOf(token));
+      for (let i = 0; i < positions.length; i += 1) {
+        assert.ok(positions[i] >= 0, `missing ${expected[i]} in: ${text}`);
+        if (i > 0) assert.ok(positions[i - 1] < positions[i], `wrong cell order (${expected[i - 1]} before ${expected[i]}): ${text}`);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should validate request size for all batch items before spawning", async () => {
+    let calls = 0;
+    const server = createServer({
+      runner: async () => {
+        calls += 1;
+        return { stdout: '{"ok":true}', stderr: "" };
+      },
+    });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const oversized = "x".repeat(1024 * 1024 + 100);
+      await assert.rejects(
+        () =>
+          client.callTool({
+            name: "gws_command",
+            arguments: {
+              service: "drive",
+              resource: "files",
+              method: "delete",
+              params: [{ fileId: "ok1" }, { fileId: "ok2" }, { fileId: oversized }],
+            },
+          }),
+        (err) => err.message.includes("Batch item 2") && err.message.includes("maximum serialized size"),
+      );
+      assert.equal(calls, 0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should enforce strict aggregate batch byte cap including headers and separators", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const tmpRoot = join(process.cwd(), "tmp");
+    mkdirSync(tmpRoot, { recursive: true });
+    const dir = mkdtempSync(join(tmpRoot, "cap-test-"));
+    const client = new Client({ name: "cap-test", version: "1.0.0" });
+    try {
+      const bin = join(dir, "gws");
+      writeFileSync(bin, '#!/bin/sh\necho \'{"data":"' + "a".repeat(200) + '"}\'\n');
+      chmodSync(bin, 0o755);
+
+      await client.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [new URL("../index.js", import.meta.url).pathname],
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GWS_MAX_BUFFER_SIZE: "512" },
+      }));
+
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "drive",
+          resource: "files",
+          method: "get",
+          params: Array.from({ length: 12 }, (_, i) => ({ fileId: `f${i}` })),
+        },
+      });
+      const outBytes = Buffer.byteLength(res.content[0].text, "utf8");
+      assert.ok(outBytes <= 512, `expected <= 512 bytes, got ${outBytes}: ${res.content[0].text}`);
+    } finally {
+      await client.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("should handle 15,000-level deep JSON with a clear depth marker and no overflow", async () => {
+    let deep = '{"leaf":1}';
+    for (let i = 0; i < 15000; i += 1) deep = `{"a":${deep}}`;
+    const server = createServer({ runner: async () => ({ stdout: deep, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "custom", resource: "deep", method: "get" },
+      });
+      assert.equal(res.isError, undefined, res.content[0].text);
+      assert.ok(res.content[0].text.includes("depth"), `expected depth marker, got: ${res.content[0].text.slice(0, 120)}`);
+      assert.ok(res.content[0].text.includes('"leaf":1'));
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should preserve unquoted HTML mail links ending with slash", async () => {
+    const html = '<p>Visit <a href=https://example.com/>Example</a> and <a href=https://example.org/ title=hi>Two</a> today.</p><script src=https://example.com/>hidden</script>';
+    const encoded = Buffer.from(html, "utf8").toString("base64url");
+    const mail = JSON.stringify({
+      id: "m-slash",
+      payload: {
+        mimeType: "text/html",
+        headers: [
+          { name: "Subject", value: "Slash link" },
+          { name: "X-Pad", value: "p".repeat(300) },
+        ],
+        body: { data: encoded },
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-slash" } },
+      });
+      const text = res.content[0].text;
+      assert.ok(text.includes("Example (https://example.com/)"), `missing link in: ${text}`);
+      assert.ok(text.includes("Two (https://example.org/)"), `missing second link in: ${text}`);
+      assert.ok(!text.includes("hidden"), `script text leaked in: ${text}`);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should fully redact multi-dot ya29 tokens, PKCS#8 keys, and mixed sensitive values", async () => {
+    const oauthTail = "SYNTHETIC_PART_123";
+    const oauthTok = ["ya29", "c", oauthTail].join(".");
+    const keyBody = "fake_pkcs8_body_000";
+    const pkcs8Key = `-----BEGIN PRIVATE KEY-----\n${keyBody}\n-----END PRIVATE KEY-----`;
+    const mixVal = "fake-pwd-111";
+    const bearerTail = "tok_mix_abc_111";
+
+    assert.equal(redactSensitiveInfo(`tok=${oauthTok}`), "tok=[REDACTED_OAUTH_TOKEN]");
+    assert.ok(!redactSensitiveInfo(`tok=${oauthTok}`).includes(oauthTail));
+    assert.equal(redactSensitiveInfo(pkcs8Key), "[REDACTED_PRIVATE_KEY]");
+
+    const mixedJson = JSON.stringify({
+      password: `${mixVal} Bearer ${bearerTail}`,
+      note: `${mixVal} [REDACTED_TOKEN]`,
+      secret: `${mixVal} [REDACTED_TOKEN]`,
+      key: pkcs8Key,
+      tok: oauthTok,
+      pad: "z".repeat(300),
+    });
+
+    const server = createServer({ runner: async () => ({ stdout: mixedJson, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      for (const raw of [false, true]) {
+        const res = await client.callTool({
+          name: "gws_command",
+          arguments: { service: "custom", resource: "creds", method: "get", raw },
+        });
+        const text = res.content[0].text;
+        for (const forbidden of [oauthTail, keyBody, bearerTail]) {
+          assert.ok(!text.includes(forbidden), `raw=${raw} leaked ${forbidden}: ${text}`);
+        }
+        const jsonPart = raw ? text : text.slice(text.indexOf("\n") + 1);
+        const parsed = JSON.parse(jsonPart);
+        assert.ok(!parsed.password.includes(mixVal), `raw=${raw} password leaked secret: ${parsed.password}`);
+        assert.ok(!parsed.secret.includes(mixVal), `raw=${raw} secret leaked secret: ${parsed.secret}`);
+        if (!raw) {
+          const match = text.match(/gws_result id="([^"]+)"/);
+          if (match) {
+            const cached = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 20000 } });
+            assert.ok(!cached.content[0].text.includes(oauthTail));
+            assert.ok(!cached.content[0].text.includes(keyBody));
+            assert.ok(!JSON.parse(cached.content[0].text.slice(cached.content[0].text.indexOf("\n") + 1)).password.includes(mixVal));
+          }
+        }
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should redact secrets joined across Docs text runs and paragraphs in compact view", async () => {
+    const splitTok = "SYNTHETIC_SPLIT_BEARER_777";
+    const keyLine = "MIIE_SPLIT_KEY_LINE_888";
+    const doc = JSON.stringify({
+      documentId: "doc-split-sec",
+      title: "Split Secrets",
+      revisionId: "r1",
+      documentStyle: { extra: "d".repeat(300) },
+      body: {
+        content: [
+          {
+            paragraph: {
+              elements: [
+                { textRun: { content: "Authorization: Bearer " } },
+                { textRun: { content: `${splitTok}\n` } },
+              ],
+            },
+          },
+          { paragraph: { elements: [{ textRun: { content: "-----BEGIN PRIVATE KEY-----\n" } }] } },
+          { paragraph: { elements: [{ textRun: { content: `${keyLine}\n` } }] } },
+          { paragraph: { elements: [{ textRun: { content: "-----END PRIVATE KEY-----\n" } }] } },
+        ],
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: doc, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-split-sec" } },
+      });
+      const text = res.content[0].text;
+      assert.ok(!text.includes(splitTok), `Docs compact leaked split bearer: ${text}`);
+      assert.ok(!text.includes(keyLine), `Docs compact leaked split key: ${text}`);
+      assert.ok(text.includes("[REDACTED_TOKEN]"));
+      assert.ok(text.includes("[REDACTED_PRIVATE_KEY]"));
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should list omitted item indexes in capped batch output", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const tmpRoot = join(process.cwd(), "tmp");
+    mkdirSync(tmpRoot, { recursive: true });
+    const dir = mkdtempSync(join(tmpRoot, "cap-idx-"));
+    const client = new Client({ name: "cap-idx", version: "1.0.0" });
+    try {
+      const bin = join(dir, "gws");
+      writeFileSync(
+        bin,
+        '#!/bin/sh\ncase "$*" in\n*big*) printf \'{"d":"%0950d"}\\n\' 1;;\n*f0*) printf \'{"ok":"f0"}\\n\';;\n*f3*) printf \'{"ok":"f3"}\\n\';;\n*f4*) printf \'{"ok":"f4"}\\n\';;\nesac\n',
+      );
+      chmodSync(bin, 0o755);
+      await client.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [new URL("../index.js", import.meta.url).pathname],
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GWS_MAX_BUFFER_SIZE: "1000" },
+      }));
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "drive",
+          resource: "files",
+          method: "get",
+          params: [{ fileId: "f0" }, { fileId: "big1" }, { fileId: "big2" }, { fileId: "f3" }, { fileId: "f4" }],
+        },
+      });
+      const text = res.content[0].text;
+      assert.ok(Buffer.byteLength(text, "utf8") <= 1000, `exceeded 1000 bytes: ${Buffer.byteLength(text, "utf8")}`);
+      assert.ok(text.includes("items 1,2 omitted"), `expected omitted indexes 1,2 in: ${text}`);
+      assert.ok(text.includes("f0") && text.includes("f3") && text.includes("f4"), `missing kept items: ${text}`);
+    } finally {
+      await client.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("should name dropped keys dynamically, show requested Drive fields, join inline Gmail text, and preserve Docs elements", async () => {
+    // 1) Drive list: show requested fields, name unrequested dropped keys
+    const driveData = JSON.stringify({
+      kind: "drive#fileList",
+      files: Array.from({ length: 4 }, (_, i) => ({
+        id: `d${i}`,
+        name: `File ${i}`,
+        mimeType: "text/plain",
+        parents: [`parent-${i}`],
+        md5Checksum: `md5-${i}`,
+        trashed: false,
+      })),
+    });
+    // 2) Calendar list: name actual dropped keys
+    const calData = JSON.stringify({
+      nextSyncToken: "sync-1",
+      timeZone: "UTC",
+      items: [
+        {
+          id: "e1",
+          start: { dateTime: "2027-01-01T10:00:00Z" },
+          end: { dateTime: "2027-01-01T11:00:00Z" },
+          summary: "Standup",
+          description: "Daily notes ".repeat(20),
+          recurringEventId: "rec-1",
+          attachments: [{ fileId: "att-1" }],
+        },
+      ],
+    });
+    // 3) +triage: name actual dropped keys
+    const triageData = JSON.stringify({
+      query: "in:inbox",
+      resultSizeEstimate: 42,
+      extraTop: "x".repeat(200),
+      messages: [{ id: "t1", date: "2027-01-01", from: "a@example.com", subject: "Hi", snippet: "preview" }],
+    });
+    // 4) Gmail: join all inline text/plain parts, ignore attachment text/plain
+    const p1 = Buffer.from("PART_ONE_TEXT", "utf8").toString("base64url");
+    const p2 = Buffer.from("PART_TWO_TEXT", "utf8").toString("base64url");
+    const attText = Buffer.from("ATTACHMENT_BODY_NOT_INLINE", "utf8").toString("base64url");
+    const gmailData = JSON.stringify({
+      id: "gm-multi",
+      historyId: "12345",
+      customField: "drop-me",
+      payload: {
+        mimeType: "multipart/mixed",
+        headers: [{ name: "Subject", value: "Multi" }, { name: "X-Extra", value: "e".repeat(200) }],
+        parts: [
+          { mimeType: "text/plain", body: { data: p1 } },
+          { mimeType: "text/plain", body: { data: p2 } },
+          { filename: "notes.txt", mimeType: "text/plain", body: { data: attText, size: 26, attachmentId: "a1" } },
+        ],
+      },
+    });
+    // 5) Docs: person chip, rich link, inline image, footnote reference & footnotes
+    const docsData = JSON.stringify({
+      documentId: "doc-rich",
+      title: "Rich Doc",
+      revisionId: "r2",
+      namedStyles: { pad: "s".repeat(300) },
+      body: {
+        content: [
+          {
+            paragraph: {
+              elements: [
+                { textRun: { content: "Owner: " } },
+                { person: { personProperties: { name: "Dana", email: "dana@example.com" } } },
+                { textRun: { content: " Link: " } },
+                { richLink: { richLinkProperties: { title: "Spec", uri: "https://example.com/spec" } } },
+                { textRun: { content: " Img: " } },
+                { inlineObjectElement: { inlineObjectId: "kix.img1" } },
+                { footnoteReference: { footnoteNumber: "1" } },
+                { textRun: { content: "\n" } },
+              ],
+            },
+          },
+        ],
+      },
+      footnotes: {
+        fn1: { content: [{ paragraph: { elements: [{ textRun: { content: "Footnote text here\n" } }] } }] },
+      },
+    });
+
+    const cases = [
+      { out: driveData, args: { service: "drive", resource: "files", method: "list", params: { fields: "files(id,name,md5Checksum)" } }, must: ["md5-0", "parents", "trashed"] },
+      { out: calData, args: { service: "calendar", resource: "events", method: "list", params: { calendarId: "primary" } }, must: ["description", "recurringEventId", "attachments", "nextSyncToken", "timeZone"] },
+      { out: triageData, args: { service: "gmail", method: "+triage", params: { query: "in:inbox" } }, must: ["extraTop", "snippet", "query", "resultSizeEstimate"] },
+      { out: gmailData, args: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "gm-multi" } }, must: ["PART_ONE_TEXT", "PART_TWO_TEXT", "customField"], mustNot: ["ATTACHMENT_BODY_NOT_INLINE"] },
+      { out: docsData, args: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-rich" } }, must: ["Dana <dana@example.com>", "[Spec](https://example.com/spec)", "kix.img1", "[^1]", "Footnote text here", "namedStyles"] },
+    ];
+
+    const failures = [];
+    for (const c of cases) {
+      const server = createServer({ runner: async () => ({ stdout: c.out, stderr: "" }) });
+      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      try {
+        const res = await client.callTool({ name: "gws_command", arguments: c.args });
+        const text = res.content[0].text;
+        for (const m of c.must) {
+          if (!text.includes(m)) failures.push(`${c.args.service} ${c.args.method} missing ${m}: ${text}`);
+        }
+        for (const f of c.mustNot || []) {
+          if (text.includes(f)) failures.push(`${c.args.service} ${c.args.method} unexpectedly included ${f}: ${text}`);
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
+  it("should preserve base64url alphabet when input is padded base64url", async () => {
+    // Plaintext produces '-' and '_' and '==' padding in base64url.
+    const plain = "Bearer tok_b64url_123 ??>>??>>";
+    const paddedB64Url = Buffer.from(plain, "utf8").toString("base64url") + "==";
+    assert.ok(paddedB64Url.includes("-") || paddedB64Url.includes("_") || plain.includes("??"));
+    // Craft guaranteed base64url characters with padding:
+    const rawWithUrlChars = Buffer.from([0xfb, 0xff, 0xfe, 0x42, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20, 0x73, 0x65, 0x63, 0x31]);
+    const paddedUrlData = `${rawWithUrlChars.toString("base64url")}==`;
+    assert.ok(paddedUrlData.includes("-") || paddedUrlData.includes("_"));
+
+    const msg = JSON.stringify({
+      id: "m-b64url",
+      payload: { mimeType: "text/plain", body: { data: paddedUrlData } },
+    });
+    const server = createServer({ runner: async () => ({ stdout: msg, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-b64url" }, raw: true },
+      });
+      const outData = JSON.parse(res.content[0].text).payload.body.data;
+      assert.ok(!/[+/]/.test(outData), `expected base64url without + or /, got: ${outData}`);
+      assert.ok(Buffer.from(outData, "base64url").toString("utf8").includes("Bearer [REDACTED_TOKEN]"));
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("should compact gws_schema while preserving supported values", async () => {
+    const rawSchema = JSON.stringify({
+      httpMethod: "POST",
+      description: "Creates a permission. More details follow.",
+      parameters: {
+        fileId: { type: "string", location: "path", required: true },
+        sendNotificationEmail: { type: "boolean", location: "query", required: false },
+      },
+      requestBody: {
+        schema: {
+          properties: {
+            role: {
+              type: "string",
+              description: "The role granted. Supported values include: * `owner` * `writer` * `commenter` * `reader`",
+            },
+          },
+        },
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: rawSchema, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const res = await client.callTool({ name: "gws_schema", arguments: { endpoint: "drive.permissions.create" } });
+    const text = res.content[0].text;
+    assert.ok(text.includes("commenter"));
+    assert.ok(text.includes("writer"));
+    assert.ok(text.includes("fileId"));
+
+    await client.close();
+    await server.close();
+  });
 });
 
 describe("runCommand", () => {
@@ -604,5 +1760,22 @@ describe("runCommand", () => {
     const pid = Number(stdout);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
+  });
+});
+
+describe("benchmark summary", () => {
+  it("should check missing facts and unexpected errors across all runs, not only the first", () => {
+    const baseRow = { name: "Task A", turns: 1, calls: 1, read: 10, written: 5, processes: 1 };
+    const summary = summarizeSamples({
+      after: [
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 10, missing: [], unexpectedErrors: [] }] },
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 20, missing: ["fact-2"], unexpectedErrors: ["step 0: boom"] }] },
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 15, missing: ["fact-3"], unexpectedErrors: [] }] },
+      ],
+    });
+    const row = summary.after.rows[0];
+    assert.equal(row.ms, 15);
+    assert.deepEqual(row.missing, ["run 2: fact-2", "run 3: fact-3"]);
+    assert.deepEqual(row.unexpectedErrors, ["run 2: step 0: boom"]);
   });
 });
