@@ -27,6 +27,7 @@ const MAX_BUFFER_SIZE = readSetting("GWS_MAX_BUFFER_SIZE", 10 * 1024 * 1024);
 const MAX_REQUEST_SIZE = readSetting("GWS_MAX_REQUEST_SIZE", 1024 * 1024);
 const MAX_CONCURRENT_PROCESSES = readSetting("GWS_MAX_CONCURRENT_PROCESSES", 4);
 const IDENTIFIER_REGEX = /^(?:\+[a-zA-Z0-9_-]+|[a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
+const FLAG_NAME_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const ENDPOINT_REGEX =
   /^[a-zA-Z0-9]+(?:\.[a-zA-Z0-9_-]+)*(?:\+[a-zA-Z0-9_-]+)?$/;
 
@@ -134,27 +135,6 @@ export function buildCommandArgs(toolName, args = {}) {
       );
     }
     if (
-      !resource ||
-      typeof resource !== "string" ||
-      !IDENTIFIER_REGEX.test(resource)
-    ) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Invalid or missing 'resource' parameter: ${JSON.stringify(resource)}`,
-      );
-    }
-    if (subResource !== undefined && subResource !== null) {
-      if (
-        typeof subResource !== "string" ||
-        !IDENTIFIER_REGEX.test(subResource)
-      ) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Invalid 'subResource' parameter: ${JSON.stringify(subResource)}`,
-        );
-      }
-    }
-    if (
       !method ||
       typeof method !== "string" ||
       !IDENTIFIER_REGEX.test(method)
@@ -164,31 +144,85 @@ export function buildCommandArgs(toolName, args = {}) {
         `Invalid or missing 'method' parameter: ${JSON.stringify(method)}`,
       );
     }
-
-    const cmdArgs = [service, resource];
-    if (subResource) {
-      cmdArgs.push(subResource);
+    const isHelper = method.startsWith("+") && !resource;
+    if (!isHelper) {
+      if (
+        !resource ||
+        typeof resource !== "string" ||
+        !IDENTIFIER_REGEX.test(resource)
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Invalid or missing 'resource' parameter: ${JSON.stringify(resource)}`,
+        );
+      }
+      if (subResource !== undefined && subResource !== null) {
+        if (
+          typeof subResource !== "string" ||
+          !IDENTIFIER_REGEX.test(subResource)
+        ) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Invalid 'subResource' parameter: ${JSON.stringify(subResource)}`,
+          );
+        }
+      }
     }
-    cmdArgs.push(method);
+
+    const cmdArgs = isHelper ? [service, method] : [service, resource];
+    if (!isHelper) {
+      if (subResource) {
+        cmdArgs.push(subResource);
+      }
+      cmdArgs.push(method);
+    }
     cmdArgs.push("--format", "json");
 
-    const addJsonObject = (name, value, flag) => {
-      const serialized = typeof value === "string" ? value : JSON.stringify(value);
-      try {
-        value = typeof value === "string" ? JSON.parse(value) : value;
-      } catch {
-        throw new McpError(ErrorCode.InvalidParams, `'${name}' must contain valid JSON.`);
-      }
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
+    const parseJsonObject = (name, value) => {
+      const parsed = typeof value === "string" ? (() => {
+        try {
+          return JSON.parse(value);
+        } catch {
+          throw new McpError(ErrorCode.InvalidParams, `'${name}' must contain valid JSON.`);
+        }
+      })() : value;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new McpError(
           ErrorCode.InvalidParams,
           `'${name}' must be an object or JSON string containing an object.`,
         );
       }
+      return parsed;
+    };
+    const addJsonObject = (name, value, flag) => {
+      const serialized = typeof value === "string" ? value : JSON.stringify(value);
+      parseJsonObject(name, value);
       cmdArgs.push(flag, serialized);
     };
 
-    if (params !== undefined && params !== null) addJsonObject("params", params, "--params");
+    if (params !== undefined && params !== null) {
+      if (isHelper) {
+        const helperParams = parseJsonObject("params", params);
+        for (const [key, value] of Object.entries(helperParams)) {
+          if (!FLAG_NAME_REGEX.test(key)) {
+            throw new McpError(
+              ErrorCode.InvalidParams,
+              `Invalid helper parameter name: ${JSON.stringify(key)}`,
+            );
+          }
+          if (value === undefined || value === null || value === false) continue;
+          if (value === true) {
+            cmdArgs.push(`--${key}`);
+          } else if (Array.isArray(value)) {
+            for (const item of value) cmdArgs.push(`--${key}=${item}`);
+          } else {
+            cmdArgs.push(`--${key}=${value}`);
+          }
+        }
+      } else {
+        addJsonObject("params", params, "--params");
+      }
+    }
     if (body !== undefined && body !== null) addJsonObject("body", body, "--json");
 
     if (pageAll === true) {
@@ -212,7 +246,7 @@ export function buildCommandArgs(toolName, args = {}) {
           "'pageDelayMs' must be a non-negative number.",
         );
       }
-      cmdArgs.push("--page-delay-ms", String(Math.floor(delay)));
+      cmdArgs.push("--page-delay", String(Math.floor(delay)));
     }
     if (apiVersion) {
       if (
@@ -229,8 +263,22 @@ export function buildCommandArgs(toolName, args = {}) {
     if (dryRun === true) {
       cmdArgs.push("--dry-run");
     }
-    if (sanitize === true) {
-      cmdArgs.push("--sanitize");
+    if (sanitize !== undefined && sanitize !== null && sanitize !== false) {
+      const template = sanitize === true
+        ? process.env.GWS_SANITIZE_TEMPLATE || process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE
+        : sanitize;
+      if (
+        typeof template !== "string" ||
+        template.trim().length === 0 ||
+        template.startsWith("-") ||
+        /[\x00-\x1f\x7f]/.test(template)
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          "Invalid 'sanitize' template. Pass 'projects/PROJECT/locations/LOCATION/templates/TEMPLATE' or set GWS_SANITIZE_TEMPLATE.",
+        );
+      }
+      cmdArgs.push("--sanitize", template);
     }
     if (upload !== undefined && upload !== null) {
       validateFilePath("upload", upload);
@@ -238,7 +286,7 @@ export function buildCommandArgs(toolName, args = {}) {
     }
     if (download !== undefined && download !== null) {
       validateFilePath("download", download);
-      cmdArgs.push("--download", download);
+      cmdArgs.push("--output", download);
     }
 
     return cmdArgs;
@@ -264,7 +312,7 @@ export function buildCommandArgs(toolName, args = {}) {
   }
 
   if (toolName === "gws_auth_status") {
-    return ["auth", "status", "--format", "json"];
+    return ["auth", "status"];
   }
 
   throw new McpError(ErrorCode.MethodNotFound, `Tool not found: ${toolName}`);
@@ -519,9 +567,9 @@ export function createServer(options = {}) {
                   "Inspect the HTTP request (method, URI, headers, body) without executing it.",
               },
               sanitize: {
-                type: "boolean",
+                anyOf: [{ type: "boolean" }, { type: "string" }],
                 description:
-                  "Scan input prompts/parameters with Google Cloud Model Armor for safety.",
+                  "Model Armor template ('projects/PROJECT/locations/LOCATION/templates/TEMPLATE'), or true to use GWS_SANITIZE_TEMPLATE.",
               },
               upload: {
                 type: "string",
@@ -534,7 +582,7 @@ export function createServer(options = {}) {
                   "Local file destination path to download media content directly to disk.",
               },
             },
-            required: ["service", "resource", "method"],
+            required: ["service", "method"],
           },
         },
         {
@@ -580,7 +628,9 @@ export function createServer(options = {}) {
       const { stdout = "", stderr = "", stdoutTruncated = false, stderrTruncated = false } = result;
       const rawText = stdout.trim() || stderr.trim();
       if (!rawText) {
-        throw new Error("Command completed successfully without JSON output.");
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+        };
       }
       if (stdoutTruncated || stderrTruncated) {
         return {
