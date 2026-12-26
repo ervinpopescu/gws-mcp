@@ -26,9 +26,35 @@ const DEFAULT_TIMEOUT_MS = readSetting("GWS_TIMEOUT_MS", 60000, { allowZero: tru
 const MAX_BUFFER_SIZE = readSetting("GWS_MAX_BUFFER_SIZE", 10 * 1024 * 1024);
 const MAX_REQUEST_SIZE = readSetting("GWS_MAX_REQUEST_SIZE", 1024 * 1024);
 const MAX_CONCURRENT_PROCESSES = readSetting("GWS_MAX_CONCURRENT_PROCESSES", 4);
+const RESULT_CACHE_MAX_ENTRIES = 50;
+const RESULT_CACHE_MAX_BYTES = 10 * 1024 * 1024;
+const RESULT_CACHE_TTL_MS = 15 * 60 * 1000;
+const RESULT_ID_PREFIX = "r_";
 const IDENTIFIER_REGEX = /^(?:\+[a-zA-Z0-9_-]+|[a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
+const FLAG_NAME_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const ENDPOINT_REGEX =
   /^[a-zA-Z0-9]+(?:\.[a-zA-Z0-9_-]+)*(?:\+[a-zA-Z0-9_-]+)?$/;
+const SENSITIVE_KEY_REGEX =
+  /^(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)$/i;
+
+// Verified against gws 0.22.5 source: helpers that honor --dry-run / --sanitize.
+const DRY_RUN_HELPERS = new Set([
+  "gmail +send",
+  "gmail +reply",
+  "gmail +reply-all",
+  "gmail +forward",
+  "gmail +read",
+  "calendar +insert",
+  "chat +send",
+  "docs +write",
+  "drive +upload",
+  "sheets +append",
+  "sheets +read",
+  "script +push",
+  "events +subscribe",
+  "events +renew",
+]);
+const SANITIZE_HELPERS = new Set(["gmail +watch"]);
 
 /**
  * Validates a file path parameter against null bytes and control characters.
@@ -51,9 +77,210 @@ function validateFilePath(paramName, filePath) {
   }
 }
 
+const CANONICAL_REDACTED_VALUE_REGEX =
+  /^(?:\[REDACTED_[A-Z_]+\]|Bearer\s+\[REDACTED_TOKEN\])$/i;
+
+function redactTextTokens(text) {
+  if (typeof text !== "string" || !text) return text;
+  return (
+    text
+      // Google OAuth access tokens (ya29.*, including multi-dot ya29.c.*)
+      .replace(/ya29\.[a-zA-Z0-9_.-]+/g, "[REDACTED_OAUTH_TOKEN]")
+      // Google API keys (AIzaSy...)
+      .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_API_KEY]")
+      // Bearer authorization tokens in header or plain text
+      .replace(/(Bearer\s+)([a-zA-Z0-9_\-.~+/=]+)/gi, "$1[REDACTED_TOKEN]")
+      // Private keys (including PKCS#8 "PRIVATE KEY" and typed keys like "RSA PRIVATE KEY")
+      .replace(
+        /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )*PRIVATE KEY-----/g,
+        "[REDACTED_PRIVATE_KEY]",
+      )
+  );
+}
+
+function readJsonStringEnd(text, start) {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    i += 1;
+  }
+  return text.length;
+}
+
+function skipJsonValue(text, start) {
+  const ch = text[start];
+  if (ch === '"') return readJsonStringEnd(text, start);
+  if (ch === "{" || ch === "[") {
+    let depth = 1;
+    let i = start + 1;
+    while (i < text.length && depth > 0) {
+      const c = text[i];
+      if (c === '"') {
+        i = readJsonStringEnd(text, i);
+        continue;
+      }
+      if (c === "{" || c === "[") depth += 1;
+      else if (c === "}" || c === "]") depth -= 1;
+      i += 1;
+    }
+    return i;
+  }
+  let i = start;
+  while (i < text.length && !/[\s,}\]]/.test(text[i])) i += 1;
+  return i;
+}
+
+function redactJsonText(text) {
+  const parts = [];
+  const stack = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const wsStart = i;
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    if (i > wsStart) parts.push(text.slice(wsStart, i));
+    if (i >= text.length) break;
+
+    const ch = text[i];
+    const top = stack[stack.length - 1];
+
+    if (top && top.type === "object" && top.expect === "value" && top.sensitive) {
+      const valEnd = skipJsonValue(text, i);
+      const rawVal = text.slice(i, valEnd);
+      if (ch === '"') {
+        const decoded = JSON.parse(rawVal);
+        const tokenRedacted = redactTextTokens(decoded);
+        parts.push(
+          CANONICAL_REDACTED_VALUE_REGEX.test(tokenRedacted)
+            ? JSON.stringify(tokenRedacted)
+            : '"[REDACTED_SENSITIVE_VALUE]"',
+        );
+      } else if (rawVal === "null") {
+        parts.push(rawVal);
+      } else {
+        parts.push('"[REDACTED_SENSITIVE_VALUE]"');
+      }
+      top.sensitive = false;
+      top.expect = "comma";
+      i = valEnd;
+      continue;
+    }
+
+    if (ch === "{") {
+      parts.push(ch);
+      stack.push({ type: "object", expect: "key", sensitive: false });
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      parts.push(ch);
+      stack.push({ type: "array" });
+      i += 1;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      parts.push(ch);
+      stack.pop();
+      const parent = stack[stack.length - 1];
+      if (parent && parent.type === "object" && parent.expect === "value") {
+        parent.expect = "comma";
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      parts.push(ch);
+      if (top && top.type === "object") top.expect = "value";
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      parts.push(ch);
+      if (top && top.type === "object") top.expect = "key";
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const strEnd = readJsonStringEnd(text, i);
+      const rawStr = text.slice(i, strEnd);
+      if (top && top.type === "object" && top.expect === "key") {
+        const key = JSON.parse(rawStr);
+        const keyRedacted = redactTextTokens(key);
+        top.sensitive = SENSITIVE_KEY_REGEX.test(key);
+        top.expect = "colon";
+        parts.push(keyRedacted !== key ? JSON.stringify(keyRedacted) : rawStr);
+      } else {
+        const decoded = JSON.parse(rawStr);
+        const tokenRedacted = redactTextTokens(decoded);
+        parts.push(tokenRedacted !== decoded ? JSON.stringify(tokenRedacted) : rawStr);
+        if (top && top.type === "object" && top.expect === "value") {
+          top.expect = "comma";
+        }
+      }
+      i = strEnd;
+      continue;
+    }
+    const valEnd = skipJsonValue(text, i);
+    parts.push(text.slice(i, valEnd));
+    if (top && top.type === "object" && top.expect === "value") {
+      top.expect = "comma";
+    }
+    i = valEnd;
+  }
+
+  return parts.join("");
+}
+
+function redactEmbeddedJson(text) {
+  const parts = [];
+  let cursor = 0;
+  let i = 0;
+  let failedParses = 0;
+  const maxFailedParses = 64;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if ((ch === "{" || ch === "[") && failedParses < maxFailedParses) {
+      const next = text[i + 1];
+      const looksLikeJson = ch === "{"
+        ? next !== undefined && /[\s"}]/.test(next)
+        : next !== undefined && /[\s\[{"0-9tfn\-\]]/.test(next);
+      if (looksLikeJson) {
+        const end = skipJsonValue(text, i);
+        const closeChar = ch === "{" ? "}" : "]";
+        if (end > i + 1 && end <= text.length && text[end - 1] === closeChar) {
+          const candidate = text.slice(i, end);
+          try {
+            JSON.parse(candidate);
+            if (i > cursor) parts.push(redactTextTokens(text.slice(cursor, i)));
+            parts.push(redactJsonText(candidate));
+            cursor = end;
+            i = end;
+            continue;
+          } catch {
+            failedParses += 1;
+          }
+        } else {
+          failedParses += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  if (cursor === 0) return redactTextTokens(text);
+  if (cursor < text.length) parts.push(redactTextTokens(text.slice(cursor)));
+  return parts.join("");
+}
+
 /**
  * Redacts sensitive tokens (OAuth access tokens, API keys, private keys, auth headers)
- * from text output to prevent accidental credential leakage into LLM context.
+ * from text, JSON, NDJSON, or prefixed CLI output without corrupting nested JSON.
  *
  * @param {string} text
  * @returns {string}
@@ -61,32 +288,127 @@ function validateFilePath(paramName, filePath) {
 export function redactSensitiveInfo(text) {
   if (typeof text !== "string" || !text) return text;
 
-  return (
-    text
-      // Google OAuth access tokens (ya29.*)
-      .replace(/ya29\.[a-zA-Z0-9_-]+/g, "[REDACTED_OAUTH_TOKEN]")
-      // Google API keys (AIzaSy...)
-      .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_API_KEY]")
-      // Bearer authorization tokens in header or JSON formats
-      .replace(
-        /((?:Bearer\s+|"authorization"\s*:\s*"Bearer\s+))([a-zA-Z0-9_\-.~+/=]+)/gi,
-        "$1[REDACTED_TOKEN]",
-      )
-      // Generic credential-bearing JSON fields (including raw authorization values).
-      .replace(
-        /("(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)"\s*:\s*)(\{[^{}]*\}|\[[^\[\]]*\])/gi,
-        (match, prefix, value) => value.includes("[REDACTED_") ? match : `${prefix}"[REDACTED_SENSITIVE_VALUE]"`,
-      )
-      .replace(
-        /("(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)"\s*:\s*)("(?:\\.|[^"\\])*"|[^,}\]\s]+)/gi,
-        (match, prefix, value) => value.includes("[REDACTED_") ? match : `${prefix}"[REDACTED_SENSITIVE_VALUE]"`,
-      )
-      // Private keys
-      .replace(
-        /-----BEGIN [A-Z ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+ PRIVATE KEY-----/g,
-        "[REDACTED_PRIVATE_KEY]",
-      )
-  );
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      JSON.parse(trimmed);
+      return redactJsonText(text);
+    } catch {
+      const lines = text.split(/\r?\n/);
+      if (lines.length > 1) {
+        const allJson = lines.every((line) => {
+          const t = line.trim();
+          if (!t) return true;
+          try {
+            JSON.parse(t);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (allJson) {
+          return lines.map((line) => (line.trim() ? redactJsonText(line) : line)).join("\n");
+        }
+      }
+    }
+  }
+
+  return redactEmbeddedJson(text);
+}
+
+function redactGmailEncodedParts(data) {
+  let changed = false;
+  const stack = [data];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) stack.push(node[i]);
+      continue;
+    }
+    if (
+      typeof node.mimeType === "string" &&
+      node.mimeType.toLowerCase().startsWith("text/") &&
+      node.body &&
+      typeof node.body.data === "string" &&
+      node.body.data.length > 0
+    ) {
+      const enc = /[+/]/.test(node.body.data) ? "base64" : "base64url";
+      const decoded = Buffer.from(node.body.data, enc).toString("utf8");
+      const redacted = redactSensitiveInfo(decoded);
+      if (redacted !== decoded) {
+        node.body.data = Buffer.from(redacted, "utf8").toString(enc);
+        changed = true;
+      }
+    }
+    for (const val of Object.values(node)) {
+      if (val && typeof val === "object") stack.push(val);
+    }
+  }
+  return changed;
+}
+
+function stringifyRedactedJson(value) {
+  try {
+    return JSON.stringify(value);
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new Error("Payload exceeded maximum JSON serialization depth during redaction.");
+    }
+    throw err;
+  }
+}
+
+/**
+ * Single redaction path for all JSON and NDJSON tool outputs before compaction,
+ * raw return, or gws_result storage.
+ */
+function redactToolJsonOutput(outText, isGmail) {
+  let parsedSingle;
+  let isSingleJson = false;
+  try {
+    parsedSingle = JSON.parse(outText);
+    isSingleJson = true;
+  } catch {
+    try {
+      for (const line of outText.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
+    } catch {
+      throw new Error("Command completed successfully but returned malformed JSON.");
+    }
+  }
+
+  let baseText = outText;
+  if (isGmail) {
+    if (isSingleJson) {
+      if (redactGmailEncodedParts(parsedSingle)) {
+        baseText = stringifyRedactedJson(parsedSingle);
+      }
+    } else {
+      const lines = outText.split(/\r?\n/);
+      let changedAny = false;
+      const updated = lines.map((line) => {
+        if (!line.trim()) return line;
+        const parsedLine = JSON.parse(line);
+        if (redactGmailEncodedParts(parsedLine)) {
+          changedAny = true;
+          return stringifyRedactedJson(parsedLine);
+        }
+        return line;
+      });
+      if (changedAny) baseText = updated.join("\n");
+    }
+  }
+
+  const redacted = redactSensitiveInfo(baseText);
+  let parsed;
+  if (isSingleJson) {
+    try {
+      parsed = JSON.parse(redacted);
+    } catch {
+      parsed = undefined;
+    }
+  }
+  return { redacted, parsed };
 }
 
 /**
@@ -134,27 +456,6 @@ export function buildCommandArgs(toolName, args = {}) {
       );
     }
     if (
-      !resource ||
-      typeof resource !== "string" ||
-      !IDENTIFIER_REGEX.test(resource)
-    ) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Invalid or missing 'resource' parameter: ${JSON.stringify(resource)}`,
-      );
-    }
-    if (subResource !== undefined && subResource !== null) {
-      if (
-        typeof subResource !== "string" ||
-        !IDENTIFIER_REGEX.test(subResource)
-      ) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Invalid 'subResource' parameter: ${JSON.stringify(subResource)}`,
-        );
-      }
-    }
-    if (
       !method ||
       typeof method !== "string" ||
       !IDENTIFIER_REGEX.test(method)
@@ -164,31 +465,86 @@ export function buildCommandArgs(toolName, args = {}) {
         `Invalid or missing 'method' parameter: ${JSON.stringify(method)}`,
       );
     }
-
-    const cmdArgs = [service, resource];
-    if (subResource) {
-      cmdArgs.push(subResource);
+    const isHelper = method.startsWith("+") && !resource;
+    const helperKey = isHelper ? `${service} ${method}` : null;
+    if (!isHelper) {
+      if (
+        !resource ||
+        typeof resource !== "string" ||
+        !IDENTIFIER_REGEX.test(resource)
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Invalid or missing 'resource' parameter: ${JSON.stringify(resource)}`,
+        );
+      }
+      if (subResource !== undefined && subResource !== null) {
+        if (
+          typeof subResource !== "string" ||
+          !IDENTIFIER_REGEX.test(subResource)
+        ) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `Invalid 'subResource' parameter: ${JSON.stringify(subResource)}`,
+          );
+        }
+      }
     }
-    cmdArgs.push(method);
+
+    const cmdArgs = isHelper ? [service, method] : [service, resource];
+    if (!isHelper) {
+      if (subResource) {
+        cmdArgs.push(subResource);
+      }
+      cmdArgs.push(method);
+    }
     cmdArgs.push("--format", "json");
 
-    const addJsonObject = (name, value, flag) => {
-      const serialized = typeof value === "string" ? value : JSON.stringify(value);
-      try {
-        value = typeof value === "string" ? JSON.parse(value) : value;
-      } catch {
-        throw new McpError(ErrorCode.InvalidParams, `'${name}' must contain valid JSON.`);
-      }
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
+    const parseJsonObject = (name, value) => {
+      const parsed = typeof value === "string" ? (() => {
+        try {
+          return JSON.parse(value);
+        } catch {
+          throw new McpError(ErrorCode.InvalidParams, `'${name}' must contain valid JSON.`);
+        }
+      })() : value;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new McpError(
           ErrorCode.InvalidParams,
           `'${name}' must be an object or JSON string containing an object.`,
         );
       }
+      return parsed;
+    };
+    const addJsonObject = (name, value, flag) => {
+      const serialized = typeof value === "string" ? value : JSON.stringify(value);
+      parseJsonObject(name, value);
       cmdArgs.push(flag, serialized);
     };
 
-    if (params !== undefined && params !== null) addJsonObject("params", params, "--params");
+    if (params !== undefined && params !== null) {
+      if (isHelper) {
+        const helperParams = parseJsonObject("params", params);
+        for (const [key, value] of Object.entries(helperParams)) {
+          if (!FLAG_NAME_REGEX.test(key)) {
+            throw new McpError(
+              ErrorCode.InvalidParams,
+              `Invalid helper parameter name: ${JSON.stringify(key)}`,
+            );
+          }
+          if (value === undefined || value === null || value === false) continue;
+          if (value === true) {
+            cmdArgs.push(`--${key}`);
+          } else if (Array.isArray(value)) {
+            for (const item of value) cmdArgs.push(`--${key}=${item}`);
+          } else {
+            cmdArgs.push(`--${key}=${value}`);
+          }
+        }
+      } else {
+        addJsonObject("params", params, "--params");
+      }
+    }
     if (body !== undefined && body !== null) addJsonObject("body", body, "--json");
 
     if (pageAll === true) {
@@ -212,7 +568,7 @@ export function buildCommandArgs(toolName, args = {}) {
           "'pageDelayMs' must be a non-negative number.",
         );
       }
-      cmdArgs.push("--page-delay-ms", String(Math.floor(delay)));
+      cmdArgs.push("--page-delay", String(Math.floor(delay)));
     }
     if (apiVersion) {
       if (
@@ -227,10 +583,36 @@ export function buildCommandArgs(toolName, args = {}) {
       cmdArgs.push("--api-version", apiVersion);
     }
     if (dryRun === true) {
+      if (isHelper && !DRY_RUN_HELPERS.has(helperKey)) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `'dryRun' is not supported for helper '${helperKey}' in gws 0.22.5 (it may execute live requests). Use the underlying API method instead.`,
+        );
+      }
       cmdArgs.push("--dry-run");
     }
-    if (sanitize === true) {
-      cmdArgs.push("--sanitize");
+    if (sanitize !== undefined && sanitize !== null && sanitize !== false) {
+      if (isHelper && !SANITIZE_HELPERS.has(helperKey)) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `'sanitize' is ignored by helper '${helperKey}' in gws 0.22.5. Only API resource methods and 'gmail +watch' scan responses with Model Armor.`,
+        );
+      }
+      const template = sanitize === true
+        ? process.env.GWS_SANITIZE_TEMPLATE || process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE
+        : sanitize;
+      if (
+        typeof template !== "string" ||
+        template.trim().length === 0 ||
+        template.startsWith("-") ||
+        /[\x00-\x1f\x7f]/.test(template)
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          "Invalid 'sanitize' template. Pass 'projects/PROJECT/locations/LOCATION/templates/TEMPLATE' or set GWS_SANITIZE_TEMPLATE.",
+        );
+      }
+      cmdArgs.push("--sanitize", template);
     }
     if (upload !== undefined && upload !== null) {
       validateFilePath("upload", upload);
@@ -238,7 +620,7 @@ export function buildCommandArgs(toolName, args = {}) {
     }
     if (download !== undefined && download !== null) {
       validateFilePath("download", download);
-      cmdArgs.push("--download", download);
+      cmdArgs.push("--output", download);
     }
 
     return cmdArgs;
@@ -264,10 +646,762 @@ export function buildCommandArgs(toolName, args = {}) {
   }
 
   if (toolName === "gws_auth_status") {
-    return ["auth", "status", "--format", "json"];
+    return ["auth", "status"];
   }
 
   throw new McpError(ErrorCode.MethodNotFound, `Tool not found: ${toolName}`);
+}
+
+/** Bounded in-memory cache of redacted raw results for `gws_result`. */
+function createResultStore() {
+  const entries = new Map();
+  let totalBytes = 0;
+  let seq = 0;
+
+  const prune = () => {
+    const now = Date.now();
+    for (const [id, entry] of entries) {
+      if (now - entry.createdAt > RESULT_CACHE_TTL_MS) {
+        totalBytes -= entry.bytes;
+        entries.delete(id);
+      }
+    }
+    while (entries.size > RESULT_CACHE_MAX_ENTRIES || totalBytes > RESULT_CACHE_MAX_BYTES) {
+      const oldest = entries.keys().next().value;
+      if (!oldest) break;
+      totalBytes -= entries.get(oldest).bytes;
+      entries.delete(oldest);
+    }
+  };
+
+  return {
+    put(text) {
+      const bytes = Buffer.byteLength(text, "utf8");
+      if (bytes > RESULT_CACHE_MAX_BYTES) return null;
+      seq += 1;
+      const id = `${RESULT_ID_PREFIX}${seq}`;
+      entries.set(id, { text, bytes, createdAt: Date.now() });
+      totalBytes += bytes;
+      prune();
+      return id;
+    },
+    get(id) {
+      prune();
+      return entries.get(id)?.text ?? null;
+    },
+  };
+}
+
+function decodeBase64Url(data) {
+  if (typeof data !== "string" || !data) return "";
+  return Buffer.from(data, "base64url").toString("utf8");
+}
+
+function findHtmlTagEnd(html, start) {
+  let quote = null;
+  for (let i = start + 1; i < html.length; i += 1) {
+    const ch = html[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === ">") return i;
+  }
+  return -1;
+}
+
+function parseHtmlTagAttrs(tagContent) {
+  let href = "";
+  let selfClosing = false;
+  let i = 0;
+  while (i < tagContent.length) {
+    while (i < tagContent.length && /\s/.test(tagContent[i])) i += 1;
+    if (i >= tagContent.length) break;
+    if (tagContent[i] === "/") {
+      i += 1;
+      while (i < tagContent.length && /\s/.test(tagContent[i])) i += 1;
+      if (i >= tagContent.length) selfClosing = true;
+      continue;
+    }
+    const nameStart = i;
+    while (i < tagContent.length && /[^\s=/>]/.test(tagContent[i])) i += 1;
+    const attrName = tagContent.slice(nameStart, i).toLowerCase();
+    while (i < tagContent.length && /\s/.test(tagContent[i])) i += 1;
+    if (tagContent[i] !== "=") {
+      if (i === nameStart) i += 1;
+      continue;
+    }
+    i += 1;
+    while (i < tagContent.length && /\s/.test(tagContent[i])) i += 1;
+    let value = "";
+    const ch = tagContent[i];
+    if (ch === '"' || ch === "'") {
+      const end = tagContent.indexOf(ch, i + 1);
+      if (end === -1) break;
+      value = tagContent.slice(i + 1, end);
+      i = end + 1;
+    } else {
+      const valStart = i;
+      while (i < tagContent.length && /[^\s>]/.test(tagContent[i])) i += 1;
+      value = tagContent.slice(valStart, i);
+    }
+    if (attrName === "href" && !href) href = value.trim();
+  }
+  return { href, selfClosing };
+}
+
+function stripHtml(html) {
+  let out = "";
+  let i = 0;
+  let skipTag = null;
+  const linkStack = [];
+  while (i < html.length) {
+    if (html[i] !== "<") {
+      if (!skipTag) out += html[i];
+      i += 1;
+      continue;
+    }
+    if (html.startsWith("<!--", i)) {
+      const commentEnd = html.indexOf("-->", i + 4);
+      i = commentEnd === -1 ? html.length : commentEnd + 3;
+      continue;
+    }
+    const end = findHtmlTagEnd(html, i);
+    if (end === -1) break;
+    const inner = html.slice(i + 1, end).trim();
+    const isClosing = inner.startsWith("/");
+    const rawName = inner.replace(/^\/+/, "");
+    const nameMatch = /^([^\s/>]+)/.exec(rawName);
+    const name = nameMatch ? nameMatch[1].toLowerCase() : "";
+    const { href, selfClosing } = isClosing
+      ? { href: "", selfClosing: false }
+      : parseHtmlTagAttrs(rawName.slice(name.length));
+    if (skipTag) {
+      if (isClosing && name === skipTag) skipTag = null;
+    } else if (!isClosing && (name === "script" || name === "style")) {
+      if (!selfClosing) skipTag = name;
+    } else if (!isClosing && name === "a" && !selfClosing) {
+      linkStack.push({ href, textStart: out.length });
+    } else if (isClosing && name === "a" && linkStack.length) {
+      const link = linkStack.pop();
+      const linkText = out.slice(link.textStart).trim();
+      if (link.href && link.href !== linkText) {
+        out += ` (${link.href})`;
+      }
+    } else if (name === "br" || (isClosing && name === "p")) {
+      out += name === "br" ? "\n" : "\n\n";
+    }
+    i = end + 1;
+  }
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+const KEEP_MAIL_HEADERS = new Set(["from", "to", "cc", "bcc", "subject", "date"]);
+const KEEP_MAIL_KEYS = new Set(["id", "threadId", "labelIds", "payload", "snippet", "_sanitization"]);
+
+function collectDroppedKeys(objects, kept) {
+  const dropped = new Set();
+  for (const obj of objects) {
+    if (!obj || typeof obj !== "object") continue;
+    for (const k of Object.keys(obj)) {
+      if (!kept.has(k)) dropped.add(k);
+    }
+  }
+  return [...dropped];
+}
+
+function extractMailParts(rootPart, out) {
+  const stack = [rootPart];
+  while (stack.length) {
+    const part = stack.pop();
+    if (!part || typeof part !== "object") continue;
+    if (part.filename) {
+      out.attachments.push({
+        filename: part.filename,
+        mimeType: part.mimeType,
+        ...(part.body?.size ? { size: part.body.size } : {}),
+        ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}),
+      });
+      continue;
+    }
+    if (Array.isArray(part.parts)) {
+      for (let i = part.parts.length - 1; i >= 0; i -= 1) stack.push(part.parts[i]);
+      continue;
+    }
+    if (part.mimeType === "text/plain" && part.body?.data) {
+      const text = decodeBase64Url(part.body.data).trim();
+      if (text) out.texts.push(text);
+    } else if (part.mimeType === "text/html" && part.body?.data) {
+      out.htmls.push(decodeBase64Url(part.body.data));
+    }
+  }
+}
+
+function compactGmailMessage(msg) {
+  const out = { id: msg.id };
+  if (msg.threadId) out.threadId = msg.threadId;
+  if (Array.isArray(msg.labelIds) && msg.labelIds.length) out.labels = msg.labelIds;
+  const headers = {};
+  for (const h of msg.payload?.headers || []) {
+    const key = String(h.name || "").toLowerCase();
+    if (KEEP_MAIL_HEADERS.has(key) && h.value) headers[key] = redactSensitiveInfo(h.value);
+  }
+  if (Object.keys(headers).length) Object.assign(out, headers);
+  const parts = { texts: [], htmls: [], attachments: [] };
+  extractMailParts(msg.payload, parts);
+  const rawBody = parts.texts.length
+    ? parts.texts.join("\n\n")
+    : parts.htmls.map((html) => stripHtml(html)).filter(Boolean).join("\n\n");
+  const body = rawBody ? redactSensitiveInfo(rawBody) : "";
+  if (body) out.body = body;
+  else if (msg.snippet) out.snippet = redactSensitiveInfo(msg.snippet);
+  if (parts.attachments.length) out.attachments = parts.attachments;
+  if (msg._sanitization !== undefined) out._sanitization = msg._sanitization;
+  return out;
+}
+
+function collectGmailOmitted(messages) {
+  const omitted = new Set(collectDroppedKeys(messages, KEEP_MAIL_KEYS));
+  let hasExtraHeaders = false;
+  let hasHtmlDuplicate = false;
+  let hasRawBase64 = false;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    for (const h of msg.payload?.headers || []) {
+      const key = String(h.name || "").toLowerCase();
+      if (key && !KEEP_MAIL_HEADERS.has(key)) hasExtraHeaders = true;
+    }
+    const parts = { texts: [], htmls: [], attachments: [] };
+    extractMailParts(msg.payload, parts);
+    if (parts.texts.length > 0 && parts.htmls.length > 0) hasHtmlDuplicate = true;
+    if (parts.texts.length > 0 || parts.htmls.length > 0) hasRawBase64 = true;
+  }
+  if (hasExtraHeaders) omitted.add("extra MIME headers");
+  if (hasHtmlDuplicate) omitted.add("HTML duplicate");
+  if (hasRawBase64) omitted.add("raw base64");
+  return [...omitted];
+}
+
+function extractParagraphText(paragraph, inlineObjects) {
+  let text = "";
+  for (const pe of paragraph.elements || []) {
+    if (pe.textRun?.content) {
+      const content = pe.textRun.content;
+      const url = pe.textRun?.textStyle?.link?.url;
+      if (url) {
+        const clean = content.replace(/\n$/, "");
+        text += clean ? `[${clean}](${url})${content.endsWith("\n") ? "\n" : ""}` : url;
+      } else {
+        text += content;
+      }
+    } else if (pe.person?.personProperties) {
+      const { name, email } = pe.person.personProperties;
+      if (name && email) text += `${name} <${email}>`;
+      else if (name || email) text += name || email;
+    } else if (pe.richLink?.richLinkProperties) {
+      const { title, uri } = pe.richLink.richLinkProperties;
+      if (title && uri) text += `[${title}](${uri})`;
+      else if (uri || title) text += uri || title;
+    } else if (pe.inlineObjectElement?.inlineObjectId) {
+      const id = pe.inlineObjectElement.inlineObjectId;
+      const title = inlineObjects?.[id]?.inlineObjectProperties?.embeddedObject?.title;
+      text += title ? `[image: ${title}]` : `[image:${id}]`;
+    } else if (pe.footnoteReference?.footnoteNumber !== undefined) {
+      text += `[^${pe.footnoteReference.footnoteNumber}]`;
+    }
+  }
+  const trimmed = text.replace(/\n$/, "");
+  if (!trimmed) return "";
+  const style = paragraph.paragraphStyle?.namedStyleType || "";
+  const m = /^HEADING_(\d)$/.exec(style);
+  return m ? `${"#".repeat(Number(m[1]))} ${trimmed}` : trimmed;
+}
+
+function extractDocContent(rootElements, lines, inlineObjects) {
+  const stack = [...(rootElements || [])].reverse();
+  while (stack.length) {
+    const el = stack.pop();
+    if (!el || typeof el !== "object") continue;
+    if (el.paragraph) {
+      const line = extractParagraphText(el.paragraph, inlineObjects);
+      if (line) lines.push(line);
+    } else if (el.table) {
+      for (const row of el.table.tableRows || []) {
+        const cells = (row.tableCells || []).map((cell) => {
+          const cellLines = [];
+          const cellStack = [...(cell.content || [])].reverse();
+          while (cellStack.length) {
+            const inner = cellStack.pop();
+            if (inner?.paragraph) {
+              const line = extractParagraphText(inner.paragraph, inlineObjects);
+              if (line) cellLines.push(line);
+            } else if (inner?.table) {
+              const rows = inner.table.tableRows || [];
+              for (let ri = rows.length - 1; ri >= 0; ri -= 1) {
+                const rowCells = rows[ri].tableCells || [];
+                for (let ci = rowCells.length - 1; ci >= 0; ci -= 1) {
+                  const content = rowCells[ci].content || [];
+                  for (let i = content.length - 1; i >= 0; i -= 1) cellStack.push(content[i]);
+                }
+              }
+            }
+          }
+          return cellLines.join(" / ");
+        });
+        lines.push(`| ${cells.join(" | ")} |`);
+      }
+    }
+  }
+}
+
+const NOISE_KEYS = new Set(["kind", "etag", "selfLink"]);
+const MAX_COMPACT_DEPTH = 1000;
+
+function stripNoise(root) {
+  if (!root || typeof root !== "object") return { value: root, omitted: [], depthExceeded: false };
+  const removedMeta = new Set();
+  let removedNulls = false;
+  let removedEmptyArrays = false;
+
+  const cloneContainer = (node) => (Array.isArray(node) ? new Array(node.length) : {});
+  const outRoot = cloneContainer(root);
+  const stack = [{ src: root, dst: outRoot, depth: 0 }];
+  const seen = new WeakMap([[root, outRoot]]);
+
+  while (stack.length) {
+    const { src, dst, depth } = stack.pop();
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length; i += 1) {
+        const v = src[i];
+        if (v && typeof v === "object") {
+          if (seen.has(v)) {
+            dst[i] = seen.get(v);
+            continue;
+          }
+          if (depth + 1 > MAX_COMPACT_DEPTH) {
+            return { value: null, omitted: [], depthExceeded: true };
+          }
+          const copy = cloneContainer(v);
+          seen.set(v, copy);
+          dst[i] = copy;
+          stack.push({ src: v, dst: copy, depth: depth + 1 });
+        } else {
+          dst[i] = v;
+        }
+      }
+      continue;
+    }
+    for (const [k, v] of Object.entries(src)) {
+      if (NOISE_KEYS.has(k)) {
+        removedMeta.add(k);
+        continue;
+      }
+      if (v === null || v === undefined) {
+        removedNulls = true;
+        continue;
+      }
+      if (Array.isArray(v) && v.length === 0) {
+        removedEmptyArrays = true;
+        continue;
+      }
+      if (typeof v === "object") {
+        if (seen.has(v)) {
+          dst[k] = seen.get(v);
+          continue;
+        }
+        if (depth + 1 > MAX_COMPACT_DEPTH) {
+          return { value: null, omitted: [], depthExceeded: true };
+        }
+        const copy = cloneContainer(v);
+        seen.set(v, copy);
+        dst[k] = copy;
+        stack.push({ src: v, dst: copy, depth: depth + 1 });
+      } else {
+        dst[k] = v;
+      }
+    }
+  }
+
+  const omitted = [...removedMeta];
+  if (removedNulls) omitted.push("null/undefined fields");
+  if (removedEmptyArrays) omitted.push("empty arrays");
+  return { value: outRoot, omitted, depthExceeded: false };
+}
+
+function firstSentence(text, max = 100) {
+  if (typeof text !== "string" || !text) return "";
+  const clean = text.replace(/\s+/g, " ").trim();
+  const dot = clean.search(/[.!?]\s/);
+  const s = dot > 0 ? clean.slice(0, dot + 1) : clean;
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+function extractSupportedValues(desc) {
+  if (typeof desc !== "string" || !/supported values include/i.test(desc)) return null;
+  const values = [...desc.matchAll(/\*\s*`([^`]+)`/g)].map((m) => m[1]);
+  return values.length ? values : null;
+}
+
+function summarizeSchemaProps(props = {}) {
+  const out = {};
+  for (const [name, def] of Object.entries(props)) {
+    if (def?.deprecated) continue;
+    const type = def?.$ref ? `$ref:${def.$ref}` : def?.type || "any";
+    const info = [type];
+    const allowed = Array.isArray(def?.enum) && def.enum.length <= 10
+      ? def.enum
+      : extractSupportedValues(def?.description);
+    if (allowed) info.push(`[${allowed.join("|")}]`);
+    const desc = firstSentence(def?.description, 55);
+    if (desc && !allowed) info.push(desc);
+    out[name] = info.join(" ");
+  }
+  return out;
+}
+
+function compactSchemaData(data) {
+  if (!data || typeof data !== "object") return null;
+  // Method schema (has parameters / httpMethod)
+  if (data.httpMethod || data.parameters) {
+    const out = {};
+    if (data.httpMethod) out.method = data.httpMethod;
+    if (data.path) out.path = data.path;
+    const desc = firstSentence(data.description, 120);
+    if (desc) out.desc = desc;
+    const req = {};
+    const opt = {};
+    for (const [name, def] of Object.entries(data.parameters || {})) {
+      if (def?.deprecated) continue;
+      const entry = def.type + (def.location ? ` (${def.location})` : "");
+      if (def.required) req[name] = entry;
+      else opt[name] = Array.isArray(def.enum) ? `${entry} [${def.enum.join("|")}]` : entry;
+    }
+    if (Object.keys(req).length) out.requiredParams = req;
+    if (Object.keys(opt).length) out.optionalParams = opt;
+    const reqSchema = data.requestBody?.schema || data.requestBody;
+    if (reqSchema?.properties) {
+      out.requestBody = summarizeSchemaProps(reqSchema.properties);
+    } else if (reqSchema?.$ref) {
+      out.requestBody = `$ref:${reqSchema.$ref}`;
+    }
+    return { value: out, omitted: "full parameter/property descriptions, deprecated fields, response schema" };
+  }
+  // Message/type schema (has properties)
+  if (data.properties) {
+    const out = {};
+    const desc = firstSentence(data.description, 120);
+    if (desc) out.desc = desc;
+    out.properties = summarizeSchemaProps(data.properties);
+    return { value: out, omitted: "long field descriptions" };
+  }
+  return null;
+}
+
+function tsvRow(values) {
+  return values.map((v) => String(v ?? "").replace(/[\t\r\n]+/g, " ")).join("\t");
+}
+
+function parseRequestedDriveFields(params) {
+  let obj = params;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return [];
+    }
+  }
+  const fields = obj?.fields;
+  if (typeof fields !== "string" || !fields) return [];
+  const start = fields.indexOf("files(");
+  if (start === -1) return [];
+  let depth = 0;
+  let end = -1;
+  for (let i = start + 5; i < fields.length; i += 1) {
+    if (fields[i] === "(") depth += 1;
+    else if (fields[i] === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (end === -1) return [];
+  const inner = fields.slice(start + 6, end);
+  const out = [];
+  let cur = "";
+  depth = 0;
+  for (let i = 0; i <= inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if ((ch === "," && depth === 0) || i === inner.length) {
+      const name = cur.split("(")[0].trim();
+      if (name && name !== "*") out.push(name);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  return out;
+}
+
+function formatDriveCell(col, file) {
+  const val = file?.[col];
+  if (col === "owners") {
+    return Array.isArray(val) ? val.map((o) => `${o.displayName || ""} <${o.emailAddress || ""}>`.trim()).join(",") : "";
+  }
+  if (val === undefined || val === null) return "";
+  return typeof val === "object" ? JSON.stringify(val) : String(val);
+}
+
+function compactPayload(toolName, args, data) {
+  if (!data || typeof data !== "object") return null;
+  if (toolName === "gws_schema") return compactSchemaData(data);
+  if (toolName !== "gws_command") return null;
+
+  const { service, resource, subResource, method } = args;
+
+  // Gmail +triage helper
+  if (service === "gmail" && method === "+triage" && Array.isArray(data.messages)) {
+    const keptCols = ["id", "date", "from", "subject"];
+    const rows = data.messages.map((m) => tsvRow(keptCols.map((k) => m?.[k])));
+    const omitted = [
+      ...new Set([
+        ...collectDroppedKeys([data], new Set(["messages", "_sanitization"])),
+        ...collectDroppedKeys(data.messages, new Set(keptCols)),
+      ]),
+      "JSON formatting",
+    ];
+    return {
+      rawText: [keptCols.join("\t"), ...rows].join("\n"),
+      omitted: omitted.join(", "),
+    };
+  }
+  // Gmail single message
+  if (service === "gmail" && subResource === "messages" && method === "get" && data.payload) {
+    const omitted = collectGmailOmitted([data]);
+    return {
+      value: compactGmailMessage(data),
+      omitted: omitted.length ? omitted.join(", ") : "JSON formatting",
+    };
+  }
+  // Gmail thread
+  if (service === "gmail" && subResource === "threads" && method === "get" && Array.isArray(data.messages)) {
+    const omitted = [
+      ...new Set([
+        ...collectDroppedKeys([data], new Set(["id", "messages", "_sanitization"])),
+        ...collectGmailOmitted(data.messages),
+      ]),
+    ];
+    return {
+      value: { id: data.id, messages: data.messages.map(compactGmailMessage) },
+      omitted: omitted.length ? omitted.join(", ") : "JSON formatting",
+    };
+  }
+  // Calendar events list
+  if (service === "calendar" && resource === "events" && method === "list" && Array.isArray(data.items)) {
+    const keptItemKeys = new Set(["id", "start", "end", "summary", "location", "hangoutLink", "attendees", "status"]);
+    const header = "id\tstart\tend\tsummary\tlocation\thangoutLink\tattendees\tstatus";
+    const rows = data.items.map((e) => tsvRow([
+      e.id,
+      e.start?.dateTime || e.start?.date || "",
+      e.end?.dateTime || e.end?.date || "",
+      e.summary || "",
+      e.location || "",
+      e.hangoutLink || "",
+      Array.isArray(e.attendees) ? e.attendees.map((a) => a.email).filter(Boolean).join(",") : "",
+      e.status && e.status !== "confirmed" ? e.status : "",
+    ]));
+    const footer = data.nextPageToken ? `\nnextPageToken: ${data.nextPageToken}` : "";
+    const attendeeOmitted = data.items.some((e) =>
+      Array.isArray(e.attendees) && e.attendees.some((a) => a && typeof a === "object" && Object.keys(a).some((k) => k !== "email")),
+    ) ? ["attendee fields"] : [];
+    const omitted = [
+      ...new Set([
+        ...collectDroppedKeys([data], new Set(["items", "nextPageToken", "_sanitization"])),
+        ...collectDroppedKeys(data.items, keptItemKeys),
+        ...attendeeOmitted,
+      ]),
+      "JSON formatting",
+    ];
+    return {
+      rawText: [header, ...rows].join("\n") + footer,
+      omitted: omitted.join(", "),
+    };
+  }
+  // Docs get
+  if (service === "docs" && resource === "documents" && method === "get" && data.body?.content) {
+    const lines = [];
+    extractDocContent(data.body.content, lines, data.inlineObjects);
+    if (data.footnotes && typeof data.footnotes === "object") {
+      const footnoteIds = Object.keys(data.footnotes);
+      if (footnoteIds.length) {
+        lines.push("", "Footnotes:");
+        for (const fnId of footnoteIds) {
+          const fnLines = [];
+          extractDocContent(data.footnotes[fnId]?.content, fnLines, data.inlineObjects);
+          if (fnLines.length) lines.push(`- ${fnLines.join(" / ")}`);
+        }
+      }
+    }
+    const omitted = [
+      ...collectDroppedKeys([data], new Set(["title", "documentId", "revisionId", "body", "footnotes", "inlineObjects", "_sanitization"])),
+      "textStyle, paragraphStyle, startIndex/endIndex",
+    ];
+    return {
+      rawText: `title: ${data.title}\ndocumentId: ${data.documentId}\nrevisionId: ${data.revisionId}\n\n${lines.join("\n")}`,
+      omitted: [...new Set(omitted)].join(", "),
+    };
+  }
+  // Sheets values get
+  if (service === "sheets" && subResource === "values" && method === "get" && Array.isArray(data.values)) {
+    const hasTsvUnsafe = data.values.some((row) =>
+      Array.isArray(row) && row.some((cell) => /[\t\r\n]/.test(String(cell ?? ""))),
+    );
+    if (hasTsvUnsafe) {
+      const compactSheet = {
+        ...(data.range ? { range: data.range } : {}),
+        ...(data.majorDimension ? { majorDimension: data.majorDimension } : {}),
+        values: data.values,
+      };
+      return {
+        rawText: JSON.stringify(compactSheet),
+        omitted: "pretty-print whitespace (kept JSON to preserve tabs/newlines in cells)",
+      };
+    }
+    const header = data.majorDimension && data.majorDimension !== "ROWS"
+      ? `${data.range || "values"} (majorDimension: ${data.majorDimension})`
+      : (data.range || "values");
+    const rows = data.values.map(tsvRow).join("\n");
+    return {
+      rawText: `${header}\n${rows}`,
+      omitted: "JSON array formatting (returned as TSV)",
+    };
+  }
+  // Drive files list
+  if (service === "drive" && resource === "files" && method === "list" && Array.isArray(data.files)) {
+    const baseCols = ["id", "name", "mimeType", "modifiedTime", "size", "owners", "webViewLink"];
+    const requested = parseRequestedDriveFields(args.params);
+    const cols = [...new Set([...baseCols, ...requested])];
+    const rows = data.files.map((x) => tsvRow(cols.map((col) => formatDriveCell(col, x))));
+    const footer = data.nextPageToken ? `\nnextPageToken: ${data.nextPageToken}` : "";
+    const omitted = [
+      ...new Set([
+        ...collectDroppedKeys([data], new Set(["files", "nextPageToken", "_sanitization"])),
+        ...collectDroppedKeys(data.files, new Set(cols)),
+      ]),
+      "JSON formatting",
+    ];
+    return {
+      rawText: [cols.join("\t"), ...rows].join("\n") + footer,
+      omitted: omitted.join(", "),
+    };
+  }
+  return null;
+}
+
+function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
+  let parsed = parsedInput;
+  if (parsed === undefined) {
+    try {
+      parsed = JSON.parse(redactedRaw);
+    } catch {
+      return redactedRaw;
+    }
+  }
+  const hasSanitization = parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.hasOwn(parsed, "_sanitization");
+  const depthNotice = () =>
+    `[compaction skipped: JSON nesting depth exceeded ${MAX_COMPACT_DEPTH}; returning raw output]\n${redactedRaw}`;
+  let compacted;
+  try {
+    compacted = compactPayload(toolName, args, parsed);
+  } catch (err) {
+    if (err instanceof RangeError) return depthNotice();
+    throw err;
+  }
+  if (compacted) {
+    let text;
+    try {
+      if (compacted.rawText !== undefined) {
+        const joined = hasSanitization
+          ? `${compacted.rawText}\n_sanitization: ${JSON.stringify(parsed._sanitization)}`
+          : compacted.rawText;
+        text = redactTextTokens(joined);
+      } else {
+        const value = hasSanitization && compacted.value && typeof compacted.value === "object" && !Array.isArray(compacted.value)
+          ? { ...compacted.value, _sanitization: parsed._sanitization }
+          : compacted.value;
+        text = JSON.stringify(value);
+      }
+    } catch (err) {
+      if (err instanceof RangeError) return depthNotice();
+      throw err;
+    }
+    if (text.length + 120 < redactedRaw.length) {
+      const id = store.put(redactedRaw);
+      const note = id
+        ? `[compacted; omitted: ${compacted.omitted}. Full raw result: gws_result id="${id}"]`
+        : `[compacted; omitted: ${compacted.omitted}. Re-run with raw:true for full output]`;
+      return `${note}\n${text}`;
+    }
+  }
+  const { value: strippedVal, omitted, depthExceeded } = stripNoise(parsed);
+  if (depthExceeded) return depthNotice();
+  let stripped;
+  try {
+    stripped = JSON.stringify(strippedVal);
+  } catch (err) {
+    if (err instanceof RangeError) return depthNotice();
+    throw err;
+  }
+  if (omitted.length > 0) {
+    const noticeOverhead = 90 + omitted.join(", ").length;
+    if (stripped.length + noticeOverhead < redactedRaw.length) {
+      const id = store.put(redactedRaw);
+      const note = id
+        ? `[compacted; omitted: ${omitted.join(", ")}. Full raw result: gws_result id="${id}"]`
+        : `[compacted; omitted: ${omitted.join(", ")}. Re-run with raw:true for full output]`;
+      return `${note}\n${stripped}`;
+    }
+    return redactedRaw;
+  }
+  if (stripped.length < redactedRaw.length) {
+    return stripped;
+  }
+  return redactedRaw;
+}
+
+function addActionHint(message, toolName, args) {
+  const hints = [];
+  if (/valueInputOption.*required/i.test(message)) {
+    hints.push('Add params.valueInputOption: "USER_ENTERED" (parses formulas/dates) or "RAW".');
+  } else if (toolName === "gws_command" && args?.service && args?.method && /unknown property|required path parameter|invalid value/i.test(message)) {
+    const ep = [args.service, args.resource, args.subResource, args.method].filter(Boolean).join(".");
+    hints.push(`Inspect valid fields with gws_schema endpoint="${ep}".`);
+  }
+  if (/401|403|authError|No credentials/i.test(message)) {
+    hints.push("Check auth with gws_auth_status or run `gws auth login`.");
+  }
+  if (/404|notFound/i.test(message)) {
+    hints.push("Verify the resource ID exists with a list/get call.");
+  }
+  return hints.length ? `${message}\nNext: ${hints.join(" ")}` : message;
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runOne = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, runOne);
+  await Promise.all(workers);
+  return results;
 }
 
 /** Active child processes are terminated before the server exits. */
@@ -290,6 +1424,68 @@ function killProcessTree(proc, signal) {
       proc.kill(signal);
     }
   } catch {}
+}
+
+function truncateUtf8(text, maxBytes) {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let end = Math.min(text.length, maxBytes);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > maxBytes) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function assembleBatchOutput(header, items, aggregateCap) {
+  const sep = "\n---\n";
+  const sepBytes = Buffer.byteLength(sep, "utf8");
+  const headerBytes = Buffer.byteLength(header, "utf8");
+  if (headerBytes >= aggregateCap) {
+    return truncateUtf8(header, aggregateCap);
+  }
+
+  const makeNotice = (indices) => {
+    const sorted = [...indices].sort((a, b) => a - b);
+    const label = sorted.length === 1 ? `item ${sorted[0]}` : `items ${sorted.join(",")}`;
+    return `[${label} omitted: aggregate batch output exceeded ${aggregateCap} bytes]`;
+  };
+
+  const kept = [];
+  const omittedIndices = [];
+  let usedBytes = headerBytes;
+
+  for (const it of items) {
+    if (it.omitted) {
+      omittedIndices.push(it.index);
+      continue;
+    }
+    const pieceBytes = (kept.length > 0 ? sepBytes : 0) + Buffer.byteLength(it.text, "utf8");
+    const reserve = omittedIndices.length > 0
+      ? (kept.length > 0 ? sepBytes : 0) + Buffer.byteLength(makeNotice([...omittedIndices, it.index]), "utf8")
+      : 0;
+    if (usedBytes + pieceBytes + reserve > aggregateCap) {
+      omittedIndices.push(it.index);
+      continue;
+    }
+    kept.push(it);
+    usedBytes += pieceBytes;
+  }
+
+  if (omittedIndices.length === 0) {
+    return header + kept.map((it) => it.text).join(sep);
+  }
+
+  while (true) {
+    const body = kept.map((it) => it.text).join(sep);
+    const notice = makeNotice(omittedIndices);
+    const candidate = kept.length > 0 ? `${header}${body}${sep}${notice}` : `${header}${notice}`;
+    if (Buffer.byteLength(candidate, "utf8") <= aggregateCap) {
+      return candidate;
+    }
+    if (kept.length === 0) {
+      return truncateUtf8(candidate, aggregateCap);
+    }
+    omittedIndices.push(kept.pop().index);
+  }
 }
 
 function serializedArgSize(args) {
@@ -443,6 +1639,7 @@ export async function terminateActiveProcesses() {
  */
 export function createServer(options = {}) {
   const runner = options.runner || runCommand;
+  const store = createResultStore();
 
   const server = new Server(
     {
@@ -462,159 +1659,306 @@ export function createServer(options = {}) {
         {
           name: "gws_command",
           description:
-            "Execute a Google Workspace CLI (gws) command to interact with Google Workspace APIs (e.g. drive, docs, sheets, gmail, calendar, etc). Supports dynamic API discovery, pagination, safety dry-runs, and file transfers.",
+            "Run gws CLI. Omit resource for +helpers. Array params batches. Outputs compacted with gws_result id.",
           inputSchema: {
             type: "object",
             properties: {
-              service: {
-                type: "string",
-                description:
-                  "The Google Workspace service (e.g. 'drive', 'sheets', 'gmail', 'calendar', 'docs', 'admin').",
-              },
-              resource: {
-                type: "string",
-                description:
-                  "The resource (e.g. 'files', 'spreadsheets', 'users').",
-              },
-              subResource: {
-                type: "string",
-                description:
-                  "An optional sub-resource (e.g. 'messages' for 'gmail users messages' or '+send' for helper).",
-              },
-              method: {
-                type: "string",
-                description:
-                  "The method to call (e.g. 'list', 'get', 'create', 'update', 'delete').",
-              },
+              service: { type: "string" },
+              resource: { type: "string" },
+              subResource: { type: "string" },
+              method: { type: "string" },
               params: {
-                anyOf: [{ type: "object" }, { type: "string" }],
-                description: "URL/query parameters as an object or a JSON string containing an object.",
+                anyOf: [{ type: "object" }, { type: "array", items: { type: "object" } }, { type: "string" }],
               },
-              body: {
-                anyOf: [{ type: "object" }, { type: "string" }],
-                description: "Request body as an object or a JSON string containing an object (for POST/PATCH/PUT).",
-              },
-              pageAll: {
-                type: "boolean",
-                description:
-                  "Auto-paginate all result pages, returning one JSON line per page (NDJSON).",
-              },
-              pageLimit: {
-                type: "number",
-                description:
-                  "Maximum number of pages to fetch when pageAll is true (default: 10).",
-              },
-              pageDelayMs: {
-                type: "number",
-                description:
-                  "Delay in milliseconds between page fetches to respect API rate limits.",
-              },
-              apiVersion: {
-                type: "string",
-                description: "Override the API version (e.g. 'v2', 'v3').",
-              },
-              dryRun: {
-                type: "boolean",
-                description:
-                  "Inspect the HTTP request (method, URI, headers, body) without executing it.",
-              },
-              sanitize: {
-                type: "boolean",
-                description:
-                  "Scan input prompts/parameters with Google Cloud Model Armor for safety.",
-              },
-              upload: {
-                type: "string",
-                description:
-                  "Local file path to upload (multipart/media upload).",
-              },
-              download: {
-                type: "string",
-                description:
-                  "Local file destination path to download media content directly to disk.",
-              },
+              body: { anyOf: [{ type: "object" }, { type: "string" }] },
+              pageAll: { type: "boolean" },
+              pageLimit: { type: "number" },
+              pageDelayMs: { type: "number" },
+              apiVersion: { type: "string" },
+              dryRun: { type: "boolean" },
+              sanitize: { anyOf: [{ type: "boolean" }, { type: "string" }] },
+              upload: { type: "string" },
+              download: { type: "string" },
+              raw: { type: "boolean" },
             },
-            required: ["service", "resource", "method"],
+            required: ["service", "method"],
           },
         },
         {
           name: "gws_schema",
-          description:
-            "Get the API schema for a specific gws endpoint (e.g. 'drive.files.list', 'gmail.users.messages.send') to inspect parameters and payload structure.",
+          description: "Compact endpoint schema (raw:true for full).",
           inputSchema: {
             type: "object",
             properties: {
-              endpoint: {
-                type: "string",
-                description:
-                  "The endpoint to get schema for (e.g. 'drive.files.list').",
-              },
-              resolveRefs: {
-                type: "boolean",
-                description:
-                  "Whether to resolve JSON schema references inline.",
-              },
+              endpoint: { type: "string" },
+              resolveRefs: { type: "boolean" },
+              raw: { type: "boolean" },
             },
             required: ["endpoint"],
           },
         },
         {
-          name: "gws_auth_status",
-          description:
-            "Check the active Google Workspace CLI authentication status, user identity, token expiration, and granted OAuth scopes.",
+          name: "gws_result",
+          description: "Fetch stored raw output (offset, limit, pointer).",
           inputSchema: {
             type: "object",
-            properties: {},
+            properties: {
+              id: { type: "string" },
+              offset: { type: "number" },
+              limit: { type: "number" },
+              pointer: { type: "string" },
+            },
+            required: ["id"],
           },
+        },
+        {
+          name: "gws_auth_status",
+          description: "Check gws auth status.",
+          inputSchema: { type: "object", properties: {} },
         },
       ],
     };
   });
 
+  const executeSingle = async (name, args, prevalidatedCmdArgs) => {
+    const cmdArgs = prevalidatedCmdArgs || buildCommandArgs(name, args);
+    const result = await runner("gws", cmdArgs);
+    const { stdout = "", stderr = "", stdoutTruncated = false, stderrTruncated = false } = result;
+    if (stdoutTruncated || stderrTruncated) {
+      throw new Error("Command output exceeded the maximum buffer size and was truncated.");
+    }
+    const outText = stdout.trim();
+    const errText = stderr.trim();
+    const diag = errText ? redactSensitiveInfo(errText) : "";
+    const withDiag = (text) => (diag ? `[stderr]\n${diag}\n${text}` : text);
+
+    if (!outText) {
+      const okJson = JSON.stringify({ ok: true });
+      return { raw: okJson, text: withDiag(okJson) };
+    }
+
+    const { redacted, parsed } = redactToolJsonOutput(outText, args.service === "gmail");
+
+    const bodyText = args.raw === true
+      ? redacted
+      : formatResultText(name, args, redacted, store, parsed);
+    return { raw: redacted, text: withDiag(bodyText) };
+  };
+
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params;
 
     try {
-      const cmdArgs = buildCommandArgs(name, args);
-      const result = await runner("gws", cmdArgs);
-      const { stdout = "", stderr = "", stdoutTruncated = false, stderrTruncated = false } = result;
-      const rawText = stdout.trim() || stderr.trim();
-      if (!rawText) {
-        throw new Error("Command completed successfully without JSON output.");
+      if (name === "gws_result") {
+        const { id, offset = 0, limit = 8000, pointer } = args;
+        if (typeof id !== "string" || !id) {
+          throw new McpError(ErrorCode.InvalidParams, "Missing or invalid 'id' parameter.");
+        }
+        if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) {
+          throw new McpError(ErrorCode.InvalidParams, "'offset' must be a non-negative integer.");
+        }
+        if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > RESULT_CACHE_MAX_BYTES) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            `'limit' must be an integer between 1 and ${RESULT_CACHE_MAX_BYTES}.`,
+          );
+        }
+        const stored = store.get(id);
+        if (stored === null) {
+          return {
+            content: [{ type: "text", text: `Result '${id}' not found or expired. Re-run the command with raw:true.` }],
+            isError: true,
+          };
+        }
+        let target = stored;
+        if (pointer !== undefined && pointer !== null && pointer !== "") {
+          if (typeof pointer !== "string") {
+            throw new McpError(ErrorCode.InvalidParams, "'pointer' must be a string.");
+          }
+          let value;
+          try {
+            value = JSON.parse(stored);
+          } catch {
+            return {
+              content: [{ type: "text", text: `Result '${id}' is not valid JSON; omit 'pointer' to slice raw text.` }],
+              isError: true,
+            };
+          }
+          const rawSegments = pointer.startsWith("/") ? pointer.slice(1).split("/") : pointer.split("/");
+          for (const rawSeg of rawSegments) {
+            if (/~(?![01])/.test(rawSeg)) {
+              throw new McpError(ErrorCode.InvalidParams, `Invalid RFC 6901 escape sequence in pointer '${pointer}'.`);
+            }
+            const seg = rawSeg.replace(/~1/g, "/").replace(/~0/g, "~");
+            if (Array.isArray(value)) {
+              if (!/^(?:0|[1-9][0-9]*)$/.test(seg) || Number(seg) >= value.length) {
+                return {
+                  content: [{ type: "text", text: `Pointer '${pointer}' not found in result '${id}'.` }],
+                  isError: true,
+                };
+              }
+              value = value[Number(seg)];
+            } else if (value !== null && typeof value === "object" && Object.hasOwn(value, seg)) {
+              value = value[seg];
+            } else {
+              return {
+                content: [{ type: "text", text: `Pointer '${pointer}' not found in result '${id}'.` }],
+                isError: true,
+              };
+            }
+          }
+          target = typeof value === "string" ? value : JSON.stringify(value);
+        }
+        const slice = target.slice(offset, offset + limit);
+        const hasMore = offset + limit < target.length;
+        const header = hasMore
+          ? `[${id} chars ${offset}-${offset + slice.length}/${target.length}; next offset=${offset + slice.length}]\n`
+          : `[${id} chars ${offset}-${offset + slice.length}/${target.length}]\n`;
+        return { content: [{ type: "text", text: header + slice }] };
       }
-      if (stdoutTruncated || stderrTruncated) {
+
+      if (name === "gws_command" && Array.isArray(args.params)) {
+        if (args.params.length === 0) {
+          throw new McpError(ErrorCode.InvalidParams, "'params' batch array must not be empty.");
+        }
+        // Validate every item before spawning any child process.
+        const cmdArgsList = args.params.map((item, idx) => {
+          try {
+            const cmdArgs = buildCommandArgs(name, { ...args, params: item });
+            if (serializedArgSize(cmdArgs) > MAX_REQUEST_SIZE) {
+              throw new McpError(
+                ErrorCode.InvalidParams,
+                `Command request exceeds maximum serialized size of ${MAX_REQUEST_SIZE} bytes.`,
+              );
+            }
+            return cmdArgs;
+          } catch (err) {
+            if (err instanceof McpError) {
+              throw new McpError(err.code, `Batch item ${idx}: ${err.message}`);
+            }
+            throw err;
+          }
+        });
+
+        const aggregateCap = Math.min(MAX_BUFFER_SIZE, RESULT_CACHE_MAX_BYTES);
+        let compactBytes = 0;
+        let rawBytes = 2; // "[]"
+        let rawOverflow = false;
+        let compactOverflow = false;
+        let okCount = 0;
+        let failCount = 0;
+        const retained = new Set();
+        const retainCompact = (entry, text) => {
+          const bytes = Buffer.byteLength(text, "utf8") + 5;
+          entry.bytes = bytes;
+          if (compactBytes + bytes <= aggregateCap) {
+            entry.text = text;
+            entry.omitted = false;
+            compactBytes += bytes;
+            retained.add(entry);
+            return;
+          }
+          compactOverflow = true;
+          const evictable = [...retained].sort((a, b) => b.bytes - a.bytes);
+          let freed = 0;
+          const toEvict = [];
+          for (const candidate of evictable) {
+            if (candidate.bytes <= bytes && freed === 0) break;
+            toEvict.push(candidate);
+            freed += candidate.bytes;
+            if (compactBytes - freed + bytes <= aggregateCap) break;
+          }
+          if (toEvict.length > 0 && compactBytes - freed + bytes <= aggregateCap) {
+            for (const victim of toEvict) {
+              retained.delete(victim);
+              compactBytes -= victim.bytes;
+              victim.text = "";
+              victim.omitted = true;
+            }
+            entry.text = text;
+            entry.omitted = false;
+            compactBytes += bytes;
+            retained.add(entry);
+          } else {
+            entry.text = "";
+            entry.omitted = true;
+          }
+        };
+
+        const items = await runWithConcurrency(
+          args.params.map((item, index) => ({ item, index, cmdArgs: cmdArgsList[index] })),
+          MAX_CONCURRENT_PROCESSES,
+          async ({ item, index, cmdArgs }) => {
+            try {
+              const single = await executeSingle(name, { ...args, params: item }, cmdArgs);
+              okCount += 1;
+              const entry = { ok: true, index, text: "", omitted: false, bytes: 0, rawEncoded: null };
+              retainCompact(entry, single.text);
+              if (!rawOverflow) {
+                const rawLen = Buffer.byteLength(single.raw, "utf8");
+                if (rawBytes + rawLen + 2 > aggregateCap) {
+                  rawOverflow = true;
+                } else {
+                  const encodedRaw = JSON.stringify(single.raw);
+                  const itemRawBytes = Buffer.byteLength(encodedRaw, "utf8") + 1;
+                  if (rawBytes + itemRawBytes > aggregateCap) {
+                    rawOverflow = true;
+                  } else {
+                    rawBytes += itemRawBytes;
+                    entry.rawEncoded = encodedRaw;
+                  }
+                }
+              }
+              return entry;
+            } catch (err) {
+              failCount += 1;
+              const msg = redactSensitiveInfo(addActionHint(err.message || String(err), name, args));
+              const entry = { ok: false, index, text: "", omitted: false, bytes: 0, rawEncoded: null };
+              retainCompact(entry, `[item ${index}] ERROR: ${msg}`);
+              if (!rawOverflow) {
+                const encodedRaw = JSON.stringify({ error: msg });
+                const itemRawBytes = Buffer.byteLength(encodedRaw, "utf8") + 1;
+                if (rawBytes + itemRawBytes > aggregateCap) {
+                  rawOverflow = true;
+                } else {
+                  rawBytes += itemRawBytes;
+                  entry.rawEncoded = encodedRaw;
+                }
+              }
+              return entry;
+            }
+          },
+        );
+
+        const statusNote = failCount > 0 ? `: ${okCount} ok, ${failCount} failed` : "";
+        let id = null;
+        if (!rawOverflow) {
+          id = store.put(`[${items.map((it) => it.rawEncoded).join(",")}]`);
+        }
+        const sepTotal = Math.max(0, items.length - 1) * 5;
+        const willOverflow = rawOverflow || compactOverflow || (compactBytes + sepTotal + 64 > aggregateCap);
+        const overflowNote = willOverflow ? `; output capped at ${aggregateCap} bytes` : "";
+        const header = id
+          ? `[batch ${items.length} calls${statusNote}${overflowNote}; full raw results: gws_result id="${id}"]\n`
+          : `[batch ${items.length} calls${statusNote}${overflowNote}]\n`;
         return {
-          content: [{ type: "text", text: "Command output exceeded the maximum buffer size and was truncated." }],
-          isError: true,
+          content: [{ type: "text", text: assembleBatchOutput(header, items, aggregateCap) }],
+          isError: failCount > 0,
         };
       }
-      try {
-        JSON.parse(rawText);
-      } catch {
-        try {
-          for (const line of rawText.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
-        } catch {
-          throw new Error("Command completed successfully but returned malformed JSON.");
-        }
-      }
-      const resultText = redactSensitiveInfo(rawText);
-      return {
-        content: [
-          {
-            type: "text",
-            text: resultText,
-          },
-        ],
-      };
+
+      const { text } = await executeSingle(name, args);
+      return { content: [{ type: "text", text }] };
     } catch (err) {
       if (err instanceof McpError) {
         throw err;
       }
+      const message = addActionHint(err.message || String(err), name, args);
       return {
         content: [
           {
             type: "text",
-            text: redactSensitiveInfo(err.message || String(err)),
+            text: redactSensitiveInfo(message),
           },
         ],
         isError: true,

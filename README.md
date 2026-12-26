@@ -127,30 +127,56 @@ Executes an arbitrary command against Google Workspace APIs.
 | Parameter | Type | Description |
 | :--- | :--- | :--- |
 | `service` *(required)* | `string` | Google Workspace service (e.g. `"drive"`, `"sheets"`, `"gmail"`, `"calendar"`, `"docs"`). |
-| `resource` *(required)* | `string` | Target resource (e.g. `"files"`, `"spreadsheets"`, `"users"`, `"events"`). |
-| `method` *(required)* | `string` | API method (e.g. `"list"`, `"get"`, `"create"`, `"update"`, `"delete"`). |
-| `subResource` | `string` | Optional sub-resource (e.g. `"messages"` or `"+send"`). |
-| `params` | `object` / `string` | Query parameters object or JSON string. |
+| `resource` | `string` | Target resource (e.g. `"files"`, `"spreadsheets"`, `"users"`, `"events"`). Omit for `+helper` methods. |
+| `method` *(required)* | `string` | API method (e.g. `"list"`, `"get"`, `"create"`, `"update"`, `"delete"`) or `+helper` (e.g. `"+triage"`, `"+send"`). |
+| `subResource` | `string` | Optional sub-resource (e.g. `"messages"`). |
+| `params` | `object` / `array` / `string` | Query/path params object, JSON string, or array of objects to batch concurrently (bounded by `GWS_MAX_CONCURRENT_PROCESSES`). |
 | `body` | `object` / `string` | Request body object or JSON string (for POST/PATCH/PUT). |
 | `pageAll` | `boolean` | Set to `true` to auto-paginate all pages (`--page-all`). |
 | `pageLimit` | `number` | Maximum number of pages to fetch with `pageAll`. |
-| `pageDelayMs` | `number` | Delay in milliseconds between page fetches. |
+| `pageDelayMs` | `number` | Delay in milliseconds between page fetches (`--page-delay`). |
 | `apiVersion` | `string` | API version override (e.g. `"v2"`, `"v3"`). |
-| `dryRun` | `boolean` | Preview the HTTP request without executing mutating changes. |
-| `sanitize` | `boolean` | Scan inputs with Google Cloud Model Armor. |
+| `dryRun` | `boolean` | Preview the HTTP request without executing mutating changes. Rejected for helpers that do not honor `--dry-run` in `gws` 0.22.5 (such as `workflow +*`). |
+| `sanitize` | `boolean` / `string` | Model Armor template (`projects/PROJECT/locations/LOCATION/templates/TEMPLATE`), or `true` to use `GWS_SANITIZE_TEMPLATE` / `GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE`. Scans API **responses** (not outgoing messages); rejected for helpers other than `gmail +watch` because `gws` 0.22.5 ignores `--sanitize` on other helpers. |
 | `upload` | `string` | Local file path to upload. |
-| `download` | `string` | Local destination path to download file content. |
+| `download` | `string` | Local destination path for output (`--output`). |
+| `raw` | `boolean` | Skip output compaction and return the raw JSON response. |
+
+> **Security note:** Helper commands such as `gmail +send` can send mail directly when invoked. Keep your MCP client approval rules in force; `dryRun: true` is supported only on helpers verified to honor it in `gws` 0.22.5, and `sanitize` scans responses (not outgoing mail) and is rejected for helpers other than `gmail +watch`.
+
+### Redaction limits
+
+Built-in token redaction is **best effort** and is **not a security boundary**. Known paths that can still return synthetic or real credentials unredacted include:
+
+- Gmail `raw` field (RFC 2822 message payload), `application/json` or `message/rfc822` MIME parts, and UTF-16 text parts.
+- HTML obfuscated tokens such as `Bearer&nbsp;SECRET` and `Bearer <b>SECRET</b>`.
+- Secrets inside JSON embedded in a string, a `+read` body, an escaped CLI error, or a Gmail `snippet`.
+- Prefixed output containing JSON after more than 64 non-JSON bracket/brace parse failures (for example, CSS rules).
+- Truncated JSON, `client_secret=SECRET`, `Authorization: Basic SECRET` in errors, and Gmail header objects `{ "name": "Authorization", "value": "Basic SECRET" }`.
+- Docs secrets split across separate `textRun` elements or paragraphs: compact mode redacts the joined text, while `raw: true` and `gws_result` still return the separate unjoined JSON pieces.
 
 ### 2. `gws_schema`
 
-Queries the API schema for a specific endpoint to inspect parameter specifications and response structures.
+Queries the API schema for a specific endpoint. Returns a compact summary by default; pass `raw: true` (or use `gws_result`) for the full schema.
 
 | Parameter | Type | Description |
 | :--- | :--- | :--- |
 | `endpoint` *(required)* | `string` | Endpoint name (e.g. `"drive.files.list"`, `"gmail.users.messages.send"`). |
 | `resolveRefs` | `boolean` | Inline `$ref` JSON schema references. |
+| `raw` | `boolean` | Return the full uncompacted schema. |
 
-### 3. `gws_auth_status`
+### 3. `gws_result`
+
+Reads the full redacted raw output (or a slice/JSON pointer) stored by a previous compacted `gws_command` or `gws_schema` call. Stored in memory (max 50 entries, 10 MB, 15 min TTL).
+
+| Parameter | Type | Description |
+| :--- | :--- | :--- |
+| `id` *(required)* | `string` | Result ID from a compacted response notice (e.g. `"r_1"`). |
+| `offset` | `number` | Character offset (default `0`). |
+| `limit` | `number` | Maximum characters to return (default `8000`). |
+| `pointer` | `string` | Slash-separated JSON path (e.g. `"messages/0"`). |
+
+### 4. `gws_auth_status`
 
 Inspects active authentication status, user email, token validity, and granted OAuth scopes.
 
