@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-check
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -12,6 +13,81 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
+/** @typedef {Record<string, unknown>} JsonObject */
+/**
+ * @typedef {object} GwsCommandArgs
+ * @property {string} service
+ * @property {string} [resource]
+ * @property {string | null} [subResource]
+ * @property {string} method
+ * @property {JsonObject | string | null} [params]
+ * @property {JsonObject | string | null} [body]
+ * @property {boolean} [pageAll]
+ * @property {number | null} [pageLimit]
+ * @property {number | null} [pageDelayMs]
+ * @property {string} [apiVersion]
+ * @property {boolean} [dryRun]
+ * @property {boolean | string | null} [sanitize]
+ * @property {string | null} [upload]
+ * @property {string | null} [download]
+ * @property {boolean} [raw]
+ */
+/**
+ * @typedef {object} GwsSchemaArgs
+ * @property {string} endpoint
+ * @property {boolean} [resolveRefs]
+ * @property {boolean} [raw]
+ */
+/**
+ * @typedef {object} GwsResultArgs
+ * @property {string} id
+ * @property {number} [offset]
+ * @property {number} [limit]
+ * @property {string | null} [pointer]
+ */
+/** @typedef {Record<string, never>} GwsAuthStatusArgs */
+/** @typedef {GwsCommandArgs | GwsSchemaArgs | GwsAuthStatusArgs} BuildCommandArgsInput */
+/**
+ * @typedef {object} RunCommandOptions
+ * @property {number} [timeoutMs]
+ * @property {number} [maxBufferSize]
+ * @property {NodeJS.ProcessEnv} [env]
+ */
+/**
+ * @typedef {object} RunCommandResult
+ * @property {string} stdout
+ * @property {string} stderr
+ * @property {boolean} [stdoutTruncated]
+ * @property {boolean} [stderrTruncated]
+ */
+/** @typedef {(cmd: string, args: string[], options?: RunCommandOptions) => Promise<RunCommandResult>} GwsToolRunner */
+/**
+ * @typedef {object} CreateServerOptions
+ * @property {GwsToolRunner} [runner]
+ */
+/**
+ * @typedef {object} ResultStore
+ * @property {(text: string) => string | null} put
+ * @property {(id: string) => string | null} get
+ */
+/** @typedef {{ rawText: string, value?: undefined, omitted: string, redactJoined?: boolean } | { rawText?: undefined, value: unknown, omitted: string, redactJoined?: undefined }} CompactedResult */
+/** @typedef {{ type: "object", expect: "key" | "colon" | "value" | "comma", sensitive: boolean } | { type: "array" }} JsonStackFrame */
+/** @typedef {{ href: string, firstNonWs: number, lastNonWs: number, firstChunkIdx: number, firstChunkOffset: number }} HtmlLinkFrame */
+/** @typedef {{ kind: "plain", text: string, bytes: number } | { kind: "html", data: string, bytes: number, text?: string }} MailLeaf */
+/** @typedef {{ kind?: undefined, bodies: Array<MailLeaf | MailBranch>, hasPlain: boolean, hasHtml: boolean, isMixed: boolean } | { kind: "alt", branches: MailBranch[], hasPlain: false, hasHtml: boolean, isMixed: false }} MailBranch */
+/** @typedef {{ branches: MailBranch[] }} MailHolder */
+/** @typedef {{ kind: "visit", part: unknown, target: MailHolder } | { kind: "finish", isAlt: boolean, isMixed: boolean, branches: MailBranch[], parent: MailHolder }} MailFrame */
+/** @typedef {{ filename: string, mimeType: unknown, size?: unknown, attachmentId?: unknown }} MailAttachment */
+/** @typedef {{ bodies: string[], attachments: MailAttachment[], skippedMimeTypes: Set<string>, omittedAltBodies: string[], hasHtmlDuplicate: boolean, hasRawBase64: boolean }} MailExtraction */
+/** @typedef {{ ok: boolean, index: number, text: string, omitted: boolean, bytes: number, rawEncoded: string | null }} BatchItem */
+/** @typedef {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable>} SpawnedProcess */
+
+/**
+ * @param {string} name
+ * @param {number} fallback
+ * @param {{ allowZero?: boolean }} [options]
+ * @returns {number}
+ */
 function readSetting(name, fallback, { allowZero = false } = {}) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
@@ -60,7 +136,7 @@ const SANITIZE_HELPERS = new Set(["gmail +watch"]);
  * Validates a file path parameter against null bytes and control characters.
  *
  * @param {string} paramName
- * @param {any} filePath
+ * @param {unknown} filePath
  */
 function validateFilePath(paramName, filePath) {
   if (typeof filePath !== "string" || filePath.trim().length === 0) {
@@ -80,6 +156,10 @@ function validateFilePath(paramName, filePath) {
 const CANONICAL_REDACTED_VALUE_REGEX =
   /^(?:\[REDACTED_(?:OAUTH_TOKEN|API_KEY|PRIVATE_KEY|SENSITIVE_VALUE|TOKEN)\]|Bearer\s+\[REDACTED_TOKEN\])$/;
 
+/**
+ * @param {string} text
+ * @returns {string}
+ */
 function redactTextTokens(text) {
   if (typeof text !== "string" || !text) return text;
   return (
@@ -98,6 +178,11 @@ function redactTextTokens(text) {
   );
 }
 
+/**
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
 function readJsonStringEnd(text, start) {
   let i = start + 1;
   while (i < text.length) {
@@ -112,6 +197,11 @@ function readJsonStringEnd(text, start) {
   return text.length;
 }
 
+/**
+ * @param {string} text
+ * @param {number} start
+ * @returns {number}
+ */
 function skipJsonValue(text, start) {
   const ch = text[start];
   if (ch === '"') return readJsonStringEnd(text, start);
@@ -135,8 +225,14 @@ function skipJsonValue(text, start) {
   return i;
 }
 
+/**
+ * @param {string} text
+ * @returns {string}
+ */
 function redactJsonText(text) {
+  /** @type {string[]} */
   const parts = [];
+  /** @type {JsonStackFrame[]} */
   const stack = [];
   let i = 0;
 
@@ -236,7 +332,12 @@ function redactJsonText(text) {
   return parts.join("");
 }
 
+/**
+ * @param {string} text
+ * @returns {string}
+ */
 function redactEmbeddedJson(text) {
+  /** @type {string[]} */
   const parts = [];
   let cursor = 0;
   let i = 0;
@@ -316,8 +417,13 @@ export function redactSensitiveInfo(text) {
   return redactEmbeddedJson(text);
 }
 
+/**
+ * @param {unknown} data
+ * @returns {boolean}
+ */
 function redactGmailEncodedParts(data) {
   let changed = false;
+  /** @type {unknown[]} */
   const stack = [data];
   while (stack.length) {
     const node = stack.pop();
@@ -326,28 +432,36 @@ function redactGmailEncodedParts(data) {
       for (let i = node.length - 1; i >= 0; i -= 1) stack.push(node[i]);
       continue;
     }
+    const rec = /** @type {Record<string, unknown>} */ (node); // Narrowed non-null, non-array object above.
+    const body = rec.body && typeof rec.body === "object"
+      ? /** @type {Record<string, unknown>} */ (rec.body)
+      : null;
     if (
-      typeof node.mimeType === "string" &&
-      node.mimeType.toLowerCase().startsWith("text/") &&
-      node.body &&
-      typeof node.body.data === "string" &&
-      node.body.data.length > 0
+      typeof rec.mimeType === "string" &&
+      rec.mimeType.toLowerCase().startsWith("text/") &&
+      body &&
+      typeof body.data === "string" &&
+      body.data.length > 0
     ) {
-      const enc = /[+/]/.test(node.body.data) ? "base64" : "base64url";
-      const decoded = Buffer.from(node.body.data, enc).toString("utf8");
+      const enc = /[+/]/.test(body.data) ? "base64" : "base64url";
+      const decoded = Buffer.from(body.data, enc).toString("utf8");
       const redacted = redactSensitiveInfo(decoded);
       if (redacted !== decoded) {
-        node.body.data = Buffer.from(redacted, "utf8").toString(enc);
+        body.data = Buffer.from(redacted, "utf8").toString(enc);
         changed = true;
       }
     }
-    for (const val of Object.values(node)) {
+    for (const val of Object.values(rec)) {
       if (val && typeof val === "object") stack.push(val);
     }
   }
   return changed;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
 function stringifyRedactedJson(value) {
   try {
     return JSON.stringify(value);
@@ -362,6 +476,10 @@ function stringifyRedactedJson(value) {
 /**
  * Single redaction path for all JSON and NDJSON tool outputs before compaction,
  * raw return, or gws_result storage.
+ *
+ * @param {string} outText
+ * @param {boolean} isGmail
+ * @returns {{ redacted: string, parsed: unknown }}
  */
 function redactToolJsonOutput(outText, isGmail) {
   let parsedSingle;
@@ -415,8 +533,26 @@ function redactToolJsonOutput(outText, isGmail) {
  * Builds the command-line arguments array for the `gws` CLI.
  * Validates inputs against flag/argument injection.
  *
+ * @overload
+ * @param {"gws_command"} toolName
+ * @param {GwsCommandArgs} args
+ * @returns {string[]}
+ */
+/**
+ * @overload
+ * @param {"gws_schema"} toolName
+ * @param {GwsSchemaArgs} args
+ * @returns {string[]}
+ */
+/**
+ * @overload
+ * @param {"gws_auth_status"} toolName
+ * @param {GwsAuthStatusArgs} [args]
+ * @returns {string[]}
+ */
+/**
  * @param {string} toolName
- * @param {Record<string, any>} [args]
+ * @param {BuildCommandArgsInput} [args]
  * @returns {string[]}
  */
 export function buildCommandArgs(toolName, args = {}) {
@@ -443,7 +579,7 @@ export function buildCommandArgs(toolName, args = {}) {
       sanitize,
       upload,
       download,
-    } = args;
+    } = /** @type {Partial<GwsCommandArgs>} */ (args); // Validated field-by-field below.
 
     if (
       !service ||
@@ -491,7 +627,8 @@ export function buildCommandArgs(toolName, args = {}) {
       }
     }
 
-    const cmdArgs = isHelper ? [service, method] : [service, resource];
+    // resource is validated as a non-empty string when !isHelper above.
+    const cmdArgs = isHelper ? [service, method] : [service, /** @type {string} */ (resource)];
     if (!isHelper) {
       if (subResource) {
         cmdArgs.push(subResource);
@@ -500,6 +637,11 @@ export function buildCommandArgs(toolName, args = {}) {
     }
     cmdArgs.push("--format", "json");
 
+    /**
+     * @param {string} name
+     * @param {unknown} value
+     * @returns {JsonObject}
+     */
     const parseJsonObject = (name, value) => {
       const parsed = typeof value === "string" ? (() => {
         try {
@@ -514,8 +656,13 @@ export function buildCommandArgs(toolName, args = {}) {
           `'${name}' must be an object or JSON string containing an object.`,
         );
       }
-      return parsed;
+      return /** @type {JsonObject} */ (parsed); // Narrowed non-null, non-array object above.
     };
+    /**
+     * @param {string} name
+     * @param {unknown} value
+     * @param {string} flag
+     */
     const addJsonObject = (name, value, flag) => {
       const serialized = typeof value === "string" ? value : JSON.stringify(value);
       parseJsonObject(name, value);
@@ -583,7 +730,7 @@ export function buildCommandArgs(toolName, args = {}) {
       cmdArgs.push("--api-version", apiVersion);
     }
     if (dryRun === true) {
-      if (isHelper && !DRY_RUN_HELPERS.has(helperKey)) {
+      if (helperKey !== null && !DRY_RUN_HELPERS.has(helperKey)) {
         throw new McpError(
           ErrorCode.InvalidParams,
           `'dryRun' is not supported for helper '${helperKey}' in gws 0.22.5 (it may execute live requests). Use the underlying API method instead.`,
@@ -592,7 +739,7 @@ export function buildCommandArgs(toolName, args = {}) {
       cmdArgs.push("--dry-run");
     }
     if (sanitize !== undefined && sanitize !== null && sanitize !== false) {
-      if (isHelper && !SANITIZE_HELPERS.has(helperKey)) {
+      if (helperKey !== null && !SANITIZE_HELPERS.has(helperKey)) {
         throw new McpError(
           ErrorCode.InvalidParams,
           `'sanitize' is ignored by helper '${helperKey}' in gws 0.22.5. Only API resource methods and 'gmail +watch' scan responses with Model Armor.`,
@@ -627,7 +774,7 @@ export function buildCommandArgs(toolName, args = {}) {
   }
 
   if (toolName === "gws_schema") {
-    const { endpoint, resolveRefs } = args;
+    const { endpoint, resolveRefs } = /** @type {Partial<GwsSchemaArgs>} */ (args); // Validated below.
     if (
       !endpoint ||
       typeof endpoint !== "string" ||
@@ -652,8 +799,13 @@ export function buildCommandArgs(toolName, args = {}) {
   throw new McpError(ErrorCode.MethodNotFound, `Tool not found: ${toolName}`);
 }
 
-/** Bounded in-memory cache of redacted raw results for `gws_result`. */
+/**
+ * Bounded in-memory cache of redacted raw results for `gws_result`.
+ *
+ * @returns {ResultStore}
+ */
 function createResultStore() {
+  /** @type {Map<string, { text: string, bytes: number, createdAt: number }>} */
   const entries = new Map();
   let totalBytes = 0;
   let seq = 0;
@@ -668,8 +820,9 @@ function createResultStore() {
     }
     while (entries.size > RESULT_CACHE_MAX_ENTRIES || totalBytes > RESULT_CACHE_MAX_BYTES) {
       const oldest = entries.keys().next().value;
-      if (!oldest) break;
-      totalBytes -= entries.get(oldest).bytes;
+      if (oldest === undefined) break;
+      const entry = entries.get(oldest);
+      if (entry) totalBytes -= entry.bytes;
       entries.delete(oldest);
     }
   };
@@ -692,11 +845,20 @@ function createResultStore() {
   };
 }
 
+/**
+ * @param {string} data
+ * @returns {string}
+ */
 function decodeBase64Url(data) {
   if (typeof data !== "string" || !data) return "";
   return Buffer.from(data, "base64url").toString("utf8");
 }
 
+/**
+ * @param {string} html
+ * @param {number} start
+ * @returns {number}
+ */
 function findHtmlTagEnd(html, start) {
   let quote = null;
   for (let i = start + 1; i < html.length; i += 1) {
@@ -711,6 +873,10 @@ function findHtmlTagEnd(html, start) {
   return -1;
 }
 
+/**
+ * @param {string} tagContent
+ * @returns {{ href: string, selfClosing: boolean }}
+ */
 function parseHtmlTagAttrs(tagContent) {
   let href = "";
   let selfClosing = false;
@@ -751,12 +917,20 @@ function parseHtmlTagAttrs(tagContent) {
   return { href, selfClosing };
 }
 
+/**
+ * @param {string} html
+ * @returns {string}
+ */
 function stripHtml(html) {
+  /** @type {string[]} */
   const chunks = [];
   let totalLen = 0;
   let i = 0;
+  /** @type {string | null} */
   let skipTag = null;
+  /** @type {HtmlLinkFrame[]} */
   const linkStack = [];
+  /** @param {string} s */
   const append = (s) => {
     if (!s) return;
     const chunkIdx = chunks.length;
@@ -806,7 +980,7 @@ function stripHtml(html) {
     } else if (!isClosing && name === "a" && !selfClosing) {
       linkStack.push({ href, firstNonWs: -1, lastNonWs: -1, firstChunkIdx: 0, firstChunkOffset: 0 });
     } else if (isClosing && name === "a" && linkStack.length) {
-      const link = linkStack.pop();
+      const link = /** @type {HtmlLinkFrame} */ (linkStack.pop()); // Non-empty: guarded by linkStack.length above.
       const spanLen = link.lastNonWs - link.firstNonWs + 1;
       let sameAsHref = false;
       if (link.href && link.firstNonWs !== -1 && spanLen === link.href.length) {
@@ -849,7 +1023,13 @@ function stripHtml(html) {
 const KEEP_MAIL_HEADERS = new Set(["from", "to", "cc", "bcc", "subject", "date"]);
 const KEEP_MAIL_KEYS = new Set(["id", "threadId", "labelIds", "payload", "snippet", "_sanitization"]);
 
+/**
+ * @param {unknown[]} objects
+ * @param {Set<string>} kept
+ * @returns {string[]}
+ */
 function collectDroppedKeys(objects, kept) {
+  /** @type {Set<string>} */
   const dropped = new Set();
   for (const obj of objects) {
     if (!obj || typeof obj !== "object") continue;
@@ -860,14 +1040,26 @@ function collectDroppedKeys(objects, kept) {
   return [...dropped];
 }
 
+/**
+ * @param {number} bytes
+ * @returns {string}
+ */
 function formatByteSize(bytes) {
   return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
 }
 
+/**
+ * @param {string} data
+ * @returns {number}
+ */
 function estimateBase64Bytes(data) {
   return Math.floor((data.replace(/=+$/, "").length * 3) / 4);
 }
 
+/**
+ * @param {{ kind: "html", data: string, bytes: number, text?: string }} item
+ * @returns {string}
+ */
 function renderHtmlBody(item) {
   if (item.text === undefined) {
     item.text = stripHtml(decodeBase64Url(item.data));
@@ -875,8 +1067,14 @@ function renderHtmlBody(item) {
   return item.text;
 }
 
+/**
+ * @param {MailBranch | MailLeaf} branch
+ * @returns {MailLeaf[]}
+ */
 function collectLeafBodies(branch) {
+  /** @type {MailLeaf[]} */
   const leaves = [];
+  /** @type {Array<MailBranch | MailLeaf>} */
   const stack = [branch];
   while (stack.length) {
     const node = stack.pop();
@@ -891,6 +1089,11 @@ function collectLeafBodies(branch) {
   return leaves;
 }
 
+/**
+ * @param {MailBranch} chosen
+ * @param {MailBranch[]} branches
+ * @param {MailExtraction} out
+ */
 function recordDiscarded(chosen, branches, out) {
   for (const b of branches) {
     if (b === chosen) continue;
@@ -906,6 +1109,10 @@ function recordDiscarded(chosen, branches, out) {
   }
 }
 
+/**
+ * @param {MailBranch | MailLeaf | undefined} node
+ * @returns {boolean}
+ */
 function hasNonEmptyBranch(node) {
   if (!node) return false;
   if (node.kind === "plain") return Boolean(node.text);
@@ -914,6 +1121,12 @@ function hasNonEmptyBranch(node) {
   return node.bodies.some(hasNonEmptyBranch);
 }
 
+/**
+ * @param {MailBranch | MailLeaf | undefined} node
+ * @param {MailExtraction} out
+ * @param {string[]} [result]
+ * @returns {string[]}
+ */
 function resolveBodies(node, out, result = []) {
   if (!node) return result;
   if (node.kind === "plain") {
@@ -933,7 +1146,12 @@ function resolveBodies(node, out, result = []) {
   return result;
 }
 
+/**
+ * @param {unknown} rootPart
+ * @returns {MailExtraction}
+ */
 function extractMailParts(rootPart) {
+  /** @type {MailExtraction} */
   const out = {
     bodies: [],
     attachments: [],
@@ -943,10 +1161,13 @@ function extractMailParts(rootPart) {
     hasRawBase64: false,
   };
   if (!rootPart || typeof rootPart !== "object") return out;
+  /** @type {MailHolder} */
   const rootHolder = { branches: [] };
+  /** @type {MailFrame[]} */
   const stack = [{ kind: "visit", part: rootPart, target: rootHolder }];
   while (stack.length) {
     const frame = stack.pop();
+    if (!frame) continue;
     if (frame.kind === "finish") {
       const { isAlt, isMixed, branches, parent } = frame;
       if (isAlt) {
@@ -964,6 +1185,7 @@ function extractMailParts(rootPart) {
           });
         }
       } else {
+        /** @type {{ bodies: Array<MailLeaf | MailBranch>, hasPlain: boolean, hasHtml: boolean, isMixed: boolean }} */
         const combined = { bodies: [], hasPlain: false, hasHtml: false, isMixed };
         for (const b of branches) {
           if (b.kind === "alt") combined.bodies.push(b);
@@ -978,17 +1200,22 @@ function extractMailParts(rootPart) {
     }
     const { part, target } = frame;
     if (!part || typeof part !== "object") continue;
-    if (part.filename) {
+    const rec = /** @type {Record<string, unknown>} */ (part); // Narrowed non-null object above.
+    const partBody = rec.body && typeof rec.body === "object"
+      ? /** @type {Record<string, unknown>} */ (rec.body)
+      : null;
+    if (rec.filename) {
       out.attachments.push({
-        filename: part.filename,
-        mimeType: part.mimeType,
-        ...(part.body?.size ? { size: part.body.size } : {}),
-        ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}),
+        filename: String(rec.filename),
+        mimeType: rec.mimeType,
+        ...(partBody?.size ? { size: partBody.size } : {}),
+        ...(partBody?.attachmentId ? { attachmentId: partBody.attachmentId } : {}),
       });
       continue;
     }
-    if (Array.isArray(part.parts)) {
-      const mime = String(part.mimeType || "").toLowerCase();
+    if (Array.isArray(rec.parts)) {
+      const mime = String(rec.mimeType || "").toLowerCase();
+      /** @type {MailHolder} */
       const childHolder = { branches: [] };
       stack.push({
         kind: "finish",
@@ -997,15 +1224,17 @@ function extractMailParts(rootPart) {
         branches: childHolder.branches,
         parent: target,
       });
-      for (let i = part.parts.length - 1; i >= 0; i -= 1) {
-        stack.push({ kind: "visit", part: part.parts[i], target: childHolder });
+      for (let i = rec.parts.length - 1; i >= 0; i -= 1) {
+        stack.push({ kind: "visit", part: rec.parts[i], target: childHolder });
       }
       continue;
     }
-    const mime = String(part.mimeType || "").toLowerCase();
-    if (mime === "text/plain" && part.body?.data) {
+    const mime = String(rec.mimeType || "").toLowerCase();
+    const data = typeof partBody?.data === "string" ? partBody.data : "";
+    const size = typeof partBody?.size === "number" ? partBody.size : 0;
+    if (mime === "text/plain" && data) {
       out.hasRawBase64 = true;
-      const text = decodeBase64Url(part.body.data).trim();
+      const text = decodeBase64Url(data).trim();
       if (text) {
         target.branches.push({
           bodies: [{ kind: "plain", text, bytes: Buffer.byteLength(text, "utf8") }],
@@ -1014,15 +1243,15 @@ function extractMailParts(rootPart) {
           isMixed: false,
         });
       }
-    } else if (mime === "text/html" && part.body?.data) {
+    } else if (mime === "text/html" && data) {
       out.hasRawBase64 = true;
       target.branches.push({
-        bodies: [{ kind: "html", data: part.body.data, bytes: part.body.size || estimateBase64Bytes(part.body.data) }],
+        bodies: [{ kind: "html", data, bytes: size || estimateBase64Bytes(data) }],
         hasPlain: false,
         hasHtml: true,
         isMixed: false,
       });
-    } else if (mime && !mime.startsWith("multipart/") && (part.body?.data || part.body?.size > 0)) {
+    } else if (mime && !mime.startsWith("multipart/") && (data || size > 0)) {
       out.skippedMimeTypes.add(mime);
     }
   }
@@ -1030,10 +1259,17 @@ function extractMailParts(rootPart) {
   return out;
 }
 
+/**
+ * @param {Record<string, any>} msg - Gmail API message shape; fields validated dynamically.
+ * @param {MailExtraction} [parts]
+ * @returns {Record<string, unknown>}
+ */
 function compactGmailMessage(msg, parts = extractMailParts(msg.payload)) {
+  /** @type {Record<string, unknown>} */
   const out = { id: msg.id };
   if (msg.threadId) out.threadId = msg.threadId;
   if (Array.isArray(msg.labelIds) && msg.labelIds.length) out.labels = msg.labelIds;
+  /** @type {Record<string, string>} */
   const headers = {};
   for (const h of msg.payload?.headers || []) {
     const key = String(h.name || "").toLowerCase();
@@ -1049,6 +1285,11 @@ function compactGmailMessage(msg, parts = extractMailParts(msg.payload)) {
   return out;
 }
 
+/**
+ * @param {Array<Record<string, any>>} messages - Gmail API message list.
+ * @param {MailExtraction[]} partsList
+ * @returns {string[]}
+ */
 function collectGmailOmitted(messages, partsList) {
   const omitted = new Set(collectDroppedKeys(messages, KEEP_MAIL_KEYS));
   let hasExtraHeaders = false;
@@ -1073,6 +1314,11 @@ function collectGmailOmitted(messages, partsList) {
   return [...omitted];
 }
 
+/**
+ * @param {Record<string, any>} paragraph - Google Docs paragraph JSON shape.
+ * @param {Record<string, any>} [inlineObjects] - Google Docs inlineObjects map.
+ * @returns {string}
+ */
 function extractParagraphText(paragraph, inlineObjects) {
   let text = "";
   for (const pe of paragraph.elements || []) {
@@ -1111,6 +1357,11 @@ function extractParagraphText(paragraph, inlineObjects) {
   return m ? `${"#".repeat(Number(m[1]))} ${trimmed}` : trimmed;
 }
 
+/**
+ * @param {Array<Record<string, any>> | undefined} rootElements - Google Docs structural elements.
+ * @param {string[]} lines
+ * @param {Record<string, any>} [inlineObjects] - Google Docs inlineObjects map.
+ */
 function extractDocContent(rootElements, lines, inlineObjects) {
   const stack = [...(rootElements || [])].reverse();
   while (stack.length) {
@@ -1121,7 +1372,8 @@ function extractDocContent(rootElements, lines, inlineObjects) {
       if (line) lines.push(line);
     } else if (el.table) {
       for (const row of el.table.tableRows || []) {
-        const cells = (row.tableCells || []).map((cell) => {
+        const cells = (row.tableCells || []).map((/** @type {Record<string, any>} */ cell) => {
+          /** @type {string[]} */
           const cellLines = [];
           const cellStack = [...(cell.content || [])].reverse();
           while (cellStack.length) {
@@ -1151,25 +1403,40 @@ function extractDocContent(rootElements, lines, inlineObjects) {
 const NOISE_KEYS = new Set(["kind", "etag", "selfLink"]);
 const MAX_COMPACT_DEPTH = 1000;
 
+/**
+ * @param {unknown} root
+ * @returns {{ value: unknown, omitted: string[], depthExceeded: boolean }}
+ */
 function stripNoise(root) {
   if (!root || typeof root !== "object") return { value: root, omitted: [], depthExceeded: false };
+  /** @type {Set<string>} */
   const removedMeta = new Set();
   let removedNulls = false;
   let removedEmptyArrays = false;
 
-  const cloneContainer = (node) => (Array.isArray(node) ? new Array(node.length) : {});
+  /**
+   * @param {unknown[]} node
+   * @returns {unknown[]}
+   */
+  const cloneArray = (node) => new Array(node.length);
+  /** @param {object} node */
+  const cloneContainer = (node) => (Array.isArray(node) ? cloneArray(node) : /** @type {Record<string, unknown>} */ ({}));
   const outRoot = cloneContainer(root);
+  /** @type {Array<{ src: object, dst: unknown[] | Record<string, unknown>, depth: number }>} */
   const stack = [{ src: root, dst: outRoot, depth: 0 }];
   const seen = new WeakMap([[root, outRoot]]);
 
   while (stack.length) {
-    const { src, dst, depth } = stack.pop();
+    const frame = stack.pop();
+    if (!frame) continue;
+    const { src, dst, depth } = frame;
     if (Array.isArray(src)) {
+      const dstArr = /** @type {unknown[]} */ (dst); // Matches cloneContainer(src) array branch.
       for (let i = 0; i < src.length; i += 1) {
         const v = src[i];
         if (v && typeof v === "object") {
           if (seen.has(v)) {
-            dst[i] = seen.get(v);
+            dstArr[i] = seen.get(v);
             continue;
           }
           if (depth + 1 > MAX_COMPACT_DEPTH) {
@@ -1177,14 +1444,15 @@ function stripNoise(root) {
           }
           const copy = cloneContainer(v);
           seen.set(v, copy);
-          dst[i] = copy;
+          dstArr[i] = copy;
           stack.push({ src: v, dst: copy, depth: depth + 1 });
         } else {
-          dst[i] = v;
+          dstArr[i] = v;
         }
       }
       continue;
     }
+    const dstObj = /** @type {Record<string, unknown>} */ (dst); // Matches cloneContainer(src) object branch.
     for (const [k, v] of Object.entries(src)) {
       if (NOISE_KEYS.has(k)) {
         removedMeta.add(k);
@@ -1200,7 +1468,7 @@ function stripNoise(root) {
       }
       if (typeof v === "object") {
         if (seen.has(v)) {
-          dst[k] = seen.get(v);
+          dstObj[k] = seen.get(v);
           continue;
         }
         if (depth + 1 > MAX_COMPACT_DEPTH) {
@@ -1208,10 +1476,10 @@ function stripNoise(root) {
         }
         const copy = cloneContainer(v);
         seen.set(v, copy);
-        dst[k] = copy;
+        dstObj[k] = copy;
         stack.push({ src: v, dst: copy, depth: depth + 1 });
       } else {
-        dst[k] = v;
+        dstObj[k] = v;
       }
     }
   }
@@ -1222,6 +1490,11 @@ function stripNoise(root) {
   return { value: outRoot, omitted, depthExceeded: false };
 }
 
+/**
+ * @param {unknown} text
+ * @param {number} [max]
+ * @returns {string}
+ */
 function firstSentence(text, max = 100) {
   if (typeof text !== "string" || !text) return "";
   const clean = text.replace(/\s+/g, " ").trim();
@@ -1230,13 +1503,22 @@ function firstSentence(text, max = 100) {
   return s.length > max ? `${s.slice(0, max - 3)}...` : s;
 }
 
+/**
+ * @param {unknown} desc
+ * @returns {string[] | null}
+ */
 function extractSupportedValues(desc) {
   if (typeof desc !== "string" || !/supported values include/i.test(desc)) return null;
   const values = [...desc.matchAll(/\*\s*`([^`]+)`/g)].map((m) => m[1]);
   return values.length ? values : null;
 }
 
+/**
+ * @param {Record<string, any>} [props] - Discovery document schema properties map.
+ * @returns {Record<string, string>}
+ */
 function summarizeSchemaProps(props = {}) {
+  /** @type {Record<string, string>} */
   const out = {};
   for (const [name, def] of Object.entries(props)) {
     if (def?.deprecated) continue;
@@ -1253,16 +1535,23 @@ function summarizeSchemaProps(props = {}) {
   return out;
 }
 
+/**
+ * @param {Record<string, any>} data - Discovery document schema object.
+ * @returns {CompactedResult | null}
+ */
 function compactSchemaData(data) {
   if (!data || typeof data !== "object") return null;
   // Method schema (has parameters / httpMethod)
   if (data.httpMethod || data.parameters) {
+    /** @type {Record<string, unknown>} */
     const out = {};
     if (data.httpMethod) out.method = data.httpMethod;
     if (data.path) out.path = data.path;
     const desc = firstSentence(data.description, 120);
     if (desc) out.desc = desc;
+    /** @type {Record<string, string>} */
     const req = {};
+    /** @type {Record<string, string>} */
     const opt = {};
     for (const [name, def] of Object.entries(data.parameters || {})) {
       if (def?.deprecated) continue;
@@ -1291,10 +1580,18 @@ function compactSchemaData(data) {
   return null;
 }
 
+/**
+ * @param {unknown[]} values
+ * @returns {string}
+ */
 function tsvRow(values) {
   return values.map((v) => String(v ?? "").replace(/[\t\r\n]+/g, " ")).join("\t");
 }
 
+/**
+ * @param {string} text
+ * @returns {string[]}
+ */
 function splitTopLevel(text) {
   const parts = [];
   let cur = "";
@@ -1314,6 +1611,10 @@ function splitTopLevel(text) {
   return parts;
 }
 
+/**
+ * @param {unknown} params
+ * @returns {string[]}
+ */
 function parseRequestedDriveFields(params) {
   let obj = params;
   if (typeof obj === "string") {
@@ -1323,7 +1624,7 @@ function parseRequestedDriveFields(params) {
       return [];
     }
   }
-  const fields = obj?.fields;
+  const fields = obj && typeof obj === "object" && "fields" in obj ? obj.fields : undefined;
   if (typeof fields !== "string" || !fields) return [];
   const out = [];
   for (const token of splitTopLevel(fields)) {
@@ -1340,6 +1641,11 @@ function parseRequestedDriveFields(params) {
   return out;
 }
 
+/**
+ * @param {string} col
+ * @param {Record<string, unknown>} file
+ * @returns {string}
+ */
 function formatDriveCell(col, file) {
   const val = file?.[col];
   if (col === "owners") {
@@ -1349,6 +1655,12 @@ function formatDriveCell(col, file) {
   return typeof val === "object" ? JSON.stringify(val) : String(val);
 }
 
+/**
+ * @param {string} toolName
+ * @param {Record<string, unknown>} args
+ * @param {Record<string, any>} data - Parsed JSON response from gws CLI.
+ * @returns {CompactedResult | null}
+ */
 function compactPayload(toolName, args, data) {
   if (!data || typeof data !== "object") return null;
   if (toolName === "gws_schema") return compactSchemaData(data);
@@ -1359,7 +1671,7 @@ function compactPayload(toolName, args, data) {
   // Gmail +triage helper
   if (service === "gmail" && method === "+triage" && Array.isArray(data.messages)) {
     const keptCols = ["id", "date", "from", "subject"];
-    const rows = data.messages.map((m) => tsvRow(keptCols.map((k) => m?.[k])));
+    const rows = data.messages.map((/** @type {Record<string, unknown>} */ m) => tsvRow(keptCols.map((k) => m?.[k])));
     const omitted = [
       ...new Set([
         ...collectDroppedKeys([data], new Set(["messages", "_sanitization"])),
@@ -1383,7 +1695,7 @@ function compactPayload(toolName, args, data) {
   }
   // Gmail thread
   if (service === "gmail" && subResource === "threads" && method === "get" && Array.isArray(data.messages)) {
-    const partsList = data.messages.map((m) => extractMailParts(m?.payload));
+    const partsList = data.messages.map((/** @type {Record<string, any>} */ m) => extractMailParts(m?.payload));
     const omitted = [
       ...new Set([
         ...collectDroppedKeys([data], new Set(["id", "messages", "_sanitization"])),
@@ -1391,7 +1703,7 @@ function compactPayload(toolName, args, data) {
       ]),
     ];
     return {
-      value: { id: data.id, messages: data.messages.map((m, i) => compactGmailMessage(m, partsList[i])) },
+      value: { id: data.id, messages: data.messages.map((/** @type {Record<string, any>} */ m, /** @type {number} */ i) => compactGmailMessage(m, partsList[i])) },
       omitted: omitted.length ? omitted.join(", ") : "JSON formatting",
     };
   }
@@ -1399,22 +1711,22 @@ function compactPayload(toolName, args, data) {
   if (service === "calendar" && resource === "events" && method === "list" && Array.isArray(data.items)) {
     const keptItemKeys = new Set(["id", "start", "end", "summary", "location", "hangoutLink", "attendees", "status"]);
     const header = "id\tstart\tend\tsummary\tlocation\thangoutLink\tattendees\tstatus";
-    const rows = data.items.map((e) => tsvRow([
+    const rows = data.items.map((/** @type {Record<string, any>} */ e) => tsvRow([
       e.id,
       e.start?.dateTime || e.start?.date || "",
       e.end?.dateTime || e.end?.date || "",
       e.summary || "",
       e.location || "",
       e.hangoutLink || "",
-      Array.isArray(e.attendees) ? e.attendees.map((a) => a.email).filter(Boolean).join(",") : "",
+      Array.isArray(e.attendees) ? e.attendees.map((/** @type {Record<string, any>} */ a) => a.email).filter(Boolean).join(",") : "",
       e.status && e.status !== "confirmed" ? e.status : "",
     ]));
     const footer = data.nextPageToken ? `\nnextPageToken: ${data.nextPageToken}` : "";
-    const attendeeOmitted = data.items.some((e) =>
-      Array.isArray(e.attendees) && e.attendees.some((a) => a && typeof a === "object" && Object.keys(a).some((k) => k !== "email")),
+    const attendeeOmitted = data.items.some((/** @type {Record<string, any>} */ e) =>
+      Array.isArray(e.attendees) && e.attendees.some((/** @type {unknown} */ a) => a && typeof a === "object" && Object.keys(a).some((k) => k !== "email")),
     ) ? ["attendee fields"] : [];
     const timeOmitted = collectDroppedKeys(
-      data.items.flatMap((e) => [e?.start, e?.end]),
+      data.items.flatMap((/** @type {Record<string, any>} */ e) => [e?.start, e?.end]),
       new Set(["dateTime", "date"]),
     ).map((k) => `start/end.${k}`);
     const omitted = [
@@ -1433,6 +1745,7 @@ function compactPayload(toolName, args, data) {
   }
   // Docs get
   if (service === "docs" && resource === "documents" && method === "get" && data.body?.content) {
+    /** @type {string[]} */
     const lines = [];
     extractDocContent(data.body.content, lines, data.inlineObjects);
     if (data.footnotes && typeof data.footnotes === "object") {
@@ -1440,6 +1753,7 @@ function compactPayload(toolName, args, data) {
       if (footnoteIds.length) {
         lines.push("", "Footnotes:");
         for (const fnId of footnoteIds) {
+          /** @type {string[]} */
           const fnLines = [];
           extractDocContent(data.footnotes[fnId]?.content, fnLines, data.inlineObjects);
           if (fnLines.length) lines.push(`- ${fnLines.join(" / ")}`);
@@ -1458,7 +1772,7 @@ function compactPayload(toolName, args, data) {
   }
   // Sheets values get
   if (service === "sheets" && subResource === "values" && method === "get" && Array.isArray(data.values)) {
-    const hasTsvUnsafe = data.values.some((row) =>
+    const hasTsvUnsafe = data.values.some((/** @type {unknown} */ row) =>
       Array.isArray(row) && row.some((cell) => /[\t\r\n]/.test(String(cell ?? ""))),
     );
     if (hasTsvUnsafe) {
@@ -1486,10 +1800,10 @@ function compactPayload(toolName, args, data) {
     const baseCols = ["id", "name", "mimeType", "modifiedTime", "size", "owners", "webViewLink"];
     const requested = parseRequestedDriveFields(args.params);
     const cols = [...new Set([...baseCols, ...requested])];
-    const rows = data.files.map((x) => tsvRow(cols.map((col) => formatDriveCell(col, x))));
+    const rows = data.files.map((/** @type {Record<string, unknown>} */ x) => tsvRow(cols.map((col) => formatDriveCell(col, x))));
     const footer = data.nextPageToken ? `\nnextPageToken: ${data.nextPageToken}` : "";
     const ownerOmitted = collectDroppedKeys(
-      data.files.flatMap((x) => (Array.isArray(x.owners) ? x.owners : [])),
+      data.files.flatMap((/** @type {Record<string, unknown>} */ x) => (Array.isArray(x.owners) ? x.owners : [])),
       new Set(["displayName", "emailAddress"]),
     ).map((k) => `owners.${k}`);
     const omitted = [
@@ -1508,6 +1822,14 @@ function compactPayload(toolName, args, data) {
   return null;
 }
 
+/**
+ * @param {string} toolName
+ * @param {Record<string, unknown>} args
+ * @param {string} redactedRaw
+ * @param {ResultStore} store
+ * @param {unknown} parsedInput
+ * @returns {string}
+ */
 function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
   let parsed = parsedInput;
   if (parsed === undefined) {
@@ -1517,12 +1839,16 @@ function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
       return redactedRaw;
     }
   }
-  const hasSanitization = parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.hasOwn(parsed, "_sanitization");
+  const parsedObj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? /** @type {Record<string, unknown>} */ (parsed) // Narrowed non-null, non-array object.
+    : null;
+  const hasSanitization = parsedObj !== null && Object.hasOwn(parsedObj, "_sanitization");
   const depthNotice = () =>
     `[compaction skipped: JSON nesting depth exceeded ${MAX_COMPACT_DEPTH}; returning raw output]\n${redactedRaw}`;
   let compacted;
   try {
-    compacted = compactPayload(toolName, args, parsed);
+    // compactPayload checks typeof data === "object" and accesses fields defensively.
+    compacted = compactPayload(toolName, args, /** @type {Record<string, any>} */ (parsed));
   } catch (err) {
     if (err instanceof RangeError) return depthNotice();
     throw err;
@@ -1538,11 +1864,11 @@ function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
             )
           : compacted.rawText;
         text = hasSanitization
-          ? `${body}\n_sanitization: ${JSON.stringify(parsed._sanitization)}`
+          ? `${body}\n_sanitization: ${JSON.stringify(parsedObj._sanitization)}`
           : body;
       } else {
         const value = hasSanitization && compacted.value && typeof compacted.value === "object" && !Array.isArray(compacted.value)
-          ? { ...compacted.value, _sanitization: parsed._sanitization }
+          ? { ...compacted.value, _sanitization: parsedObj._sanitization }
           : compacted.value;
         text = JSON.stringify(value);
       }
@@ -1584,6 +1910,10 @@ function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
   return redactedRaw;
 }
 
+/**
+ * @param {unknown} err
+ * @returns {string}
+ */
 function errorMessage(err) {
   if (err && typeof err === "object" && "message" in err && err.message) {
     return String(err.message);
@@ -1591,6 +1921,12 @@ function errorMessage(err) {
   return String(err);
 }
 
+/**
+ * @param {string} message
+ * @param {string} toolName
+ * @param {Record<string, unknown>} args
+ * @returns {string}
+ */
 function addActionHint(message, toolName, args) {
   const hints = [];
   if (/valueInputOption.*required/i.test(message)) {
@@ -1608,7 +1944,15 @@ function addActionHint(message, toolName, args) {
   return hints.length ? `${message}\nNext: ${hints.join(" ")}` : message;
 }
 
+/**
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} worker
+ * @returns {Promise<R[]>}
+ */
 async function runWithConcurrency(items, limit, worker) {
+  /** @type {R[]} */
   const results = new Array(items.length);
   let next = 0;
   const runOne = async () => {
@@ -1622,15 +1966,24 @@ async function runWithConcurrency(items, limit, worker) {
   return results;
 }
 
-/** Active child processes are terminated before the server exits. */
+/** @type {Set<SpawnedProcess>} */
 const activeProcesses = new Set();
 
+/**
+ * @param {string} name
+ * @param {unknown} value
+ * @param {{ allowZero?: boolean }} [options]
+ */
 function validateRunSetting(name, value, { allowZero = false } = {}) {
-  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
     throw new TypeError(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
   }
 }
 
+/**
+ * @param {SpawnedProcess} proc
+ * @param {NodeJS.Signals} signal
+ */
 function killProcessTree(proc, signal) {
   try {
     if (process.platform !== "win32" && proc.pid) {
@@ -1644,6 +1997,11 @@ function killProcessTree(proc, signal) {
   } catch {}
 }
 
+/**
+ * @param {string} text
+ * @param {number} maxBytes
+ * @returns {string}
+ */
 function truncateUtf8(text, maxBytes) {
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   let end = Math.min(text.length, maxBytes);
@@ -1653,6 +2011,12 @@ function truncateUtf8(text, maxBytes) {
   return text.slice(0, end);
 }
 
+/**
+ * @param {string} header
+ * @param {BatchItem[]} items
+ * @param {number} aggregateCap
+ * @returns {string}
+ */
 function assembleBatchOutput(header, items, aggregateCap) {
   const sep = "\n---\n";
   const sepBytes = Buffer.byteLength(sep, "utf8");
@@ -1661,13 +2025,19 @@ function assembleBatchOutput(header, items, aggregateCap) {
     return truncateUtf8(header, aggregateCap);
   }
 
+  /**
+   * @param {number[]} indices
+   * @returns {string}
+   */
   const makeNotice = (indices) => {
     const sorted = [...indices].sort((a, b) => a - b);
     const label = sorted.length === 1 ? `item ${sorted[0]}` : `items ${sorted.join(",")}`;
     return `[${label} omitted: aggregate batch output exceeded ${aggregateCap} bytes]`;
   };
 
+  /** @type {BatchItem[]} */
   const kept = [];
+  /** @type {number[]} */
   const omittedIndices = [];
   let usedBytes = headerBytes;
 
@@ -1702,10 +2072,16 @@ function assembleBatchOutput(header, items, aggregateCap) {
     if (kept.length === 0) {
       return truncateUtf8(candidate, aggregateCap);
     }
-    omittedIndices.push(kept.pop().index);
+    const evicted = kept.pop();
+    if (!evicted) return truncateUtf8(candidate, aggregateCap);
+    omittedIndices.push(evicted.index);
   }
 }
 
+/**
+ * @param {string[]} args
+ * @returns {number}
+ */
 function serializedArgSize(args) {
   return Buffer.byteLength(JSON.stringify(args), "utf8");
 }
@@ -1715,7 +2091,7 @@ function serializedArgSize(args) {
  *
  * @param {string} cmd
  * @param {string[]} args
- * @param {object} [options]
+ * @param {RunCommandOptions} [options]
  * @returns {Promise<{ stdout: string, stderr: string, stdoutTruncated: boolean, stderrTruncated: boolean }>}
  */
 export const runCommand = async (cmd, args, options = {}) => {
@@ -1734,6 +2110,7 @@ export const runCommand = async (cmd, args, options = {}) => {
   }
 
   return new Promise((resolve, reject) => {
+    /** @type {SpawnedProcess} */
     let proc;
     try {
       proc = spawn(cmd, args, {
@@ -1756,6 +2133,7 @@ export const runCommand = async (cmd, args, options = {}) => {
     let stderrTruncated = false;
     let timedOut = false;
     let settled = false;
+    /** @type {NodeJS.Timeout | null} */
     let killTimer = null;
 
     const timer = timeoutMs > 0 ? setTimeout(() => {
@@ -1766,6 +2144,10 @@ export const runCommand = async (cmd, args, options = {}) => {
     }, timeoutMs) : null;
     if (timer?.unref) timer.unref();
 
+    /**
+     * @param {Buffer} chunk
+     * @param {"stdout" | "stderr"} stream
+     */
     const appendChunk = (chunk, stream) => {
       const isStdout = stream === "stdout";
       const currentBytes = isStdout ? stdoutBytes : stderrBytes;
@@ -1781,8 +2163,8 @@ export const runCommand = async (cmd, args, options = {}) => {
         if (accepted.byteLength < chunk.byteLength) stderrTruncated = true;
       }
     };
-    proc.stdout.on("data", (chunk) => appendChunk(chunk, "stdout"));
-    proc.stderr.on("data", (chunk) => appendChunk(chunk, "stderr"));
+    proc.stdout.on("data", (/** @type {Buffer} */ chunk) => appendChunk(chunk, "stdout"));
+    proc.stderr.on("data", (/** @type {Buffer} */ chunk) => appendChunk(chunk, "stderr"));
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
@@ -1790,6 +2172,10 @@ export const runCommand = async (cmd, args, options = {}) => {
       activeProcesses.delete(proc);
     };
 
+    /**
+     * @param {number | null} code
+     * @param {NodeJS.Signals | null} signal
+     */
     const finish = (code, signal) => {
       if (settled) return;
       settled = true;
@@ -1813,7 +2199,7 @@ export const runCommand = async (cmd, args, options = {}) => {
     // Kill the process group even when the leader exits first.
     proc.on("exit", () => killProcessTree(proc, "SIGTERM"));
 
-    proc.on("error", (err) => {
+    proc.on("error", (/** @type {NodeJS.ErrnoException} */ err) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -1828,7 +2214,8 @@ export const runCommand = async (cmd, args, options = {}) => {
 
 export async function terminateActiveProcesses() {
   const processes = [...activeProcesses];
-  await Promise.all(processes.map((proc) => new Promise((resolve) => {
+  await Promise.all(processes.map((proc) => /** @type {Promise<void>} */ (new Promise((resolve) => {
+    /** @type {NodeJS.Timeout | null} */
     let killTimer = null;
     const done = () => {
       if (killTimer) clearTimeout(killTimer);
@@ -1844,15 +2231,14 @@ export async function terminateActiveProcesses() {
     if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
     killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), 2000);
     if (killTimer.unref) killTimer.unref();
-  })));
+  }))));
 }
 
 /**
  * Creates and configures the MCP Server instance.
  * Accepts an optional runner override for testing.
  *
- * @param {object} [options]
- * @param {(cmd: string, args: string[]) => Promise<{ stdout: string, stderr: string }>} [options.runner]
+ * @param {CreateServerOptions} [options]
  * @returns {Server}
  */
 export function createServer(options = {}) {
@@ -1938,8 +2324,15 @@ export function createServer(options = {}) {
     };
   });
 
+  /**
+   * @param {string} name
+   * @param {Record<string, unknown>} args
+   * @param {string[]} [prevalidatedCmdArgs]
+   * @returns {Promise<{ raw: string, text: string }>}
+   */
   const executeSingle = async (name, args, prevalidatedCmdArgs) => {
-    const cmdArgs = prevalidatedCmdArgs || buildCommandArgs(name, args);
+    // Untrusted MCP arguments are validated field-by-field inside buildCommandArgs.
+    const cmdArgs = prevalidatedCmdArgs || buildCommandArgs(/** @type {"gws_command"} */ (name), /** @type {GwsCommandArgs} */ (args));
     const result = await runner("gws", cmdArgs);
     const { stdout = "", stderr = "", stdoutTruncated = false, stderrTruncated = false } = result;
     if (stdoutTruncated || stderrTruncated) {
@@ -1948,6 +2341,7 @@ export function createServer(options = {}) {
     const outText = stdout.trim();
     const errText = stderr.trim();
     const diag = errText ? redactSensitiveInfo(errText) : "";
+    /** @param {string} text */
     const withDiag = (text) => (diag ? `[stderr]\n${diag}\n${text}` : text);
 
     if (!outText) {
@@ -2042,7 +2436,8 @@ export function createServer(options = {}) {
         // Validate every item before spawning any child process.
         const cmdArgsList = args.params.map((item, idx) => {
           try {
-            const cmdArgs = buildCommandArgs(name, { ...args, params: item });
+            // Untrusted batch item validated field-by-field inside buildCommandArgs.
+            const cmdArgs = buildCommandArgs("gws_command", /** @type {GwsCommandArgs} */ ({ ...args, params: item }));
             if (serializedArgSize(cmdArgs) > MAX_REQUEST_SIZE) {
               throw new McpError(
                 ErrorCode.InvalidParams,
@@ -2065,7 +2460,12 @@ export function createServer(options = {}) {
         let compactOverflow = false;
         let okCount = 0;
         let failCount = 0;
+        /** @type {Set<BatchItem>} */
         const retained = new Set();
+        /**
+         * @param {BatchItem} entry
+         * @param {string} text
+         */
         const retainCompact = (entry, text) => {
           const bytes = Buffer.byteLength(text, "utf8") + 5;
           entry.bytes = bytes;
@@ -2077,6 +2477,7 @@ export function createServer(options = {}) {
             return;
           }
           compactOverflow = true;
+          /** @type {BatchItem | null} */
           let largest = null;
           for (const candidate of retained) {
             if (candidate.bytes > bytes && (!largest || candidate.bytes > largest.bytes)) {
@@ -2105,6 +2506,7 @@ export function createServer(options = {}) {
             try {
               const single = await executeSingle(name, { ...args, params: item }, cmdArgs);
               okCount += 1;
+              /** @type {BatchItem} */
               const entry = { ok: true, index, text: "", omitted: false, bytes: 0, rawEncoded: null };
               retainCompact(entry, single.text);
               if (!rawOverflow) {
@@ -2126,6 +2528,7 @@ export function createServer(options = {}) {
             } catch (err) {
               failCount += 1;
               const msg = redactSensitiveInfo(addActionHint(errorMessage(err), name, args));
+              /** @type {BatchItem} */
               const entry = { ok: false, index, text: "", omitted: false, bytes: 0, rawEncoded: null };
               retainCompact(entry, `[item ${index}] ERROR: ${msg}`);
               if (!rawOverflow) {
