@@ -1584,6 +1584,13 @@ function formatResultText(toolName, args, redactedRaw, store, parsedInput) {
   return redactedRaw;
 }
 
+function errorMessage(err) {
+  if (err && typeof err === "object" && "message" in err && err.message) {
+    return String(err.message);
+  }
+  return String(err);
+}
+
 function addActionHint(message, toolName, args) {
   const hints = [];
   if (/valueInputOption.*required/i.test(message)) {
@@ -2118,7 +2125,7 @@ export function createServer(options = {}) {
               return entry;
             } catch (err) {
               failCount += 1;
-              const msg = redactSensitiveInfo(addActionHint(err.message || String(err), name, args));
+              const msg = redactSensitiveInfo(addActionHint(errorMessage(err), name, args));
               const entry = { ok: false, index, text: "", omitted: false, bytes: 0, rawEncoded: null };
               retainCompact(entry, `[item ${index}] ERROR: ${msg}`);
               if (!rawOverflow) {
@@ -2159,7 +2166,7 @@ export function createServer(options = {}) {
       if (err instanceof McpError) {
         throw err;
       }
-      const message = addActionHint(err.message || String(err), name, args);
+      const message = addActionHint(errorMessage(err), name, args);
       return {
         content: [
           {

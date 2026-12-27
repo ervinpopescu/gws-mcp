@@ -2276,6 +2276,37 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       '{"authorization":"Bearer [REDACTED_TOKEN]","token":"[REDACTED_TOKEN]"}',
     );
   });
+
+  it("should return isError when a runner rejects with null", async () => {
+    const server = createServer({ runner: async () => { throw null; } });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const single = await client.callTool({
+        name: "gws_auth_status",
+        arguments: {},
+      });
+      assert.equal(single.isError, true);
+      assert.equal(single.content[0].text, "null");
+
+      const batch = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "gmail",
+          resource: "users",
+          subResource: "messages",
+          method: "get",
+          params: [{ id: "m1" }],
+        },
+      });
+      assert.equal(batch.isError, true);
+      assert.ok(batch.content[0].text.includes("[item 0] ERROR: null"));
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });
 
 describe("runCommand", () => {
