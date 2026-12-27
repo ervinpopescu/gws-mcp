@@ -9,9 +9,13 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+
+/** @type {{ version: string }} */
+const { version } = createRequire(import.meta.url)("./package.json");
 
 /** @typedef {Record<string, unknown>} JsonObject */
 /**
@@ -2248,7 +2252,7 @@ export function createServer(options = {}) {
   const server = new Server(
     {
       name: "google-workspace-mcp",
-      version: "1.0.0",
+      version,
     },
     {
       capabilities: {

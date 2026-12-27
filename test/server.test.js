@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -2275,6 +2276,20 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       redactSensitiveInfo(JSON.stringify({ authorization: "Bearer [REDACTED_TOKEN]", token: "[REDACTED_TOKEN]" })),
       '{"authorization":"Bearer [REDACTED_TOKEN]","token":"[REDACTED_TOKEN]"}',
     );
+  });
+
+  it("should report the version of package.json", async () => {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    const server = createServer();
+    const client = new Client({ name: "test-client", version: "0.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      assert.equal(client.getServerVersion()?.version, version);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 
   it("should return isError when a runner rejects with null", async () => {
