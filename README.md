@@ -241,6 +241,12 @@ After merging the release PR, manually publish a GitHub release. Create a tag
 matches `package.json`. Publishing the GitHub release starts the existing
 **Publish to npm** workflow, which runs the tests before publishing.
 
+The workflow uses npm
+[trusted publishing](https://docs.npmjs.com/trusted-publishers), so no npm token
+is stored. In the package settings on npmjs.com, the trusted publisher must be
+GitHub Actions with the repository `ervinpopescu/gws-mcp`, the workflow
+`publish.yml`, and permission to run `npm publish`.
+
 ---
 
 ## License
