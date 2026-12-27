@@ -9,6 +9,7 @@ import {
   runCommand,
   redactSensitiveInfo,
 } from "../index.js";
+import { summarizeSamples } from "../bench/run.js";
 
 describe("buildCommandArgs", () => {
   describe("gws_command", () => {
@@ -2338,3 +2339,19 @@ describe("runCommand", () => {
   });
 });
 
+describe("benchmark summary", () => {
+  it("should check missing facts and unexpected errors across all runs, not only the first", () => {
+    const baseRow = { name: "Task A", turns: 1, calls: 1, read: 10, written: 5, processes: 1 };
+    const summary = summarizeSamples({
+      after: [
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 10, missing: [], unexpectedErrors: [] }] },
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 20, missing: ["fact-2"], unexpectedErrors: ["step 0: boom"] }] },
+        { toolTokens: 100, rows: [{ ...baseRow, ms: 15, missing: ["fact-3"], unexpectedErrors: [] }] },
+      ],
+    });
+    const row = summary.after.rows[0];
+    assert.equal(row.ms, 15);
+    assert.deepEqual(row.missing, ["run 2: fact-2", "run 3: fact-3"]);
+    assert.deepEqual(row.unexpectedErrors, ["run 2: step 0: boom"]);
+  });
+});
