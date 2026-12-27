@@ -107,7 +107,7 @@ describe("buildCommandArgs", () => {
         "--page-all",
         "--page-limit",
         "5",
-        "--page-delay-ms",
+        "--page-delay",
         "250",
         "--api-version",
         "v3",
@@ -115,12 +115,13 @@ describe("buildCommandArgs", () => {
     });
 
     it("should handle safety and file transfer flags (dryRun, sanitize, upload, download)", () => {
+      const template = "projects/p/locations/l/templates/t";
       const args = buildCommandArgs("gws_command", {
         service: "drive",
         resource: "files",
         method: "create",
         dryRun: true,
-        sanitize: true,
+        sanitize: template,
         upload: "/tmp/upload.pdf",
         download: "/tmp/download.pdf",
       });
@@ -132,11 +133,93 @@ describe("buildCommandArgs", () => {
         "json",
         "--dry-run",
         "--sanitize",
+        template,
         "--upload",
         "/tmp/upload.pdf",
-        "--download",
+        "--output",
         "/tmp/download.pdf",
       ]);
+    });
+
+    it("should require a sanitize template when sanitize is true without env var", () => {
+      const prevA = process.env.GWS_SANITIZE_TEMPLATE;
+      const prevB = process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE;
+      delete process.env.GWS_SANITIZE_TEMPLATE;
+      delete process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE;
+      try {
+        assert.throws(
+          () =>
+            buildCommandArgs("gws_command", {
+              service: "drive",
+              resource: "files",
+              method: "list",
+              sanitize: true,
+            }),
+          (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams,
+        );
+        process.env.GWS_SANITIZE_TEMPLATE = "projects/p/locations/l/templates/env-t";
+        assert.deepEqual(
+          buildCommandArgs("gws_command", {
+            service: "drive",
+            resource: "files",
+            method: "list",
+            sanitize: true,
+          }),
+          [
+            "drive",
+            "files",
+            "list",
+            "--format",
+            "json",
+            "--sanitize",
+            "projects/p/locations/l/templates/env-t",
+          ],
+        );
+      } finally {
+        if (prevA === undefined) delete process.env.GWS_SANITIZE_TEMPLATE;
+        else process.env.GWS_SANITIZE_TEMPLATE = prevA;
+        if (prevB === undefined) delete process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE;
+        else process.env.GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE = prevB;
+      }
+    });
+
+    it("should build helper commands like +triage and +send", () => {
+      assert.deepEqual(
+        buildCommandArgs("gws_command", {
+          service: "gmail",
+          method: "+triage",
+          params: { query: "from:dana", max: 10 },
+        }),
+        ["gmail", "+triage", "--format", "json", "--query=from:dana", "--max=10"],
+      );
+      assert.deepEqual(
+        buildCommandArgs("gws_command", {
+          service: "gmail",
+          method: "+send",
+          params: { to: "dana@example.com", subject: "--dash", body: "hi", html: true, draft: false },
+          dryRun: true,
+        }),
+        [
+          "gmail",
+          "+send",
+          "--format",
+          "json",
+          "--to=dana@example.com",
+          "--subject=--dash",
+          "--body=hi",
+          "--html",
+          "--dry-run",
+        ],
+      );
+      assert.throws(
+        () =>
+          buildCommandArgs("gws_command", {
+            service: "gmail",
+            method: "+send",
+            params: { "--bad": "x" },
+          }),
+        (err) => err instanceof McpError && err.code === ErrorCode.InvalidParams,
+      );
     });
 
     it("should reject file paths with null bytes or control characters", () => {
@@ -255,7 +338,7 @@ describe("buildCommandArgs", () => {
   describe("gws_auth_status", () => {
     it("should build auth status command", () => {
       const args = buildCommandArgs("gws_auth_status", {});
-      assert.deepEqual(args, ["auth", "status", "--format", "json"]);
+      assert.deepEqual(args, ["auth", "status"]);
     });
   });
 
@@ -385,16 +468,42 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
 
     assert.equal(recordedCalls.length, 1);
     assert.equal(recordedCalls[0].cmd, "gws");
-    assert.deepEqual(recordedCalls[0].args, [
-      "auth",
-      "status",
-      "--format",
-      "json",
-    ]);
+    assert.deepEqual(recordedCalls[0].args, ["auth", "status"]);
     assert.ok(result.content[0].text.includes("[REDACTED_OAUTH_TOKEN]"));
     assert.ok(result.content[0].text.includes("[REDACTED_API_KEY]"));
     assert.ok(!result.content[0].text.includes(mockToken));
     assert.equal(result.isError, undefined);
+
+    await client.close();
+    await server.close();
+  });
+
+  it("should succeed when a command exits 0 with empty output (e.g. drive files delete)", async () => {
+    const mockRunner = async () => ({ stdout: "", stderr: "" });
+    const server = createServer({ runner: mockRunner });
+    const client = new Client(
+      { name: "test-client", version: "1.0.0" },
+      { capabilities: {} },
+    );
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    const result = await client.callTool({
+      name: "gws_command",
+      arguments: {
+        service: "drive",
+        resource: "files",
+        method: "delete",
+        params: { fileId: "old-file-id" },
+      },
+    });
+    assert.equal(result.isError, undefined);
+    const parsed = JSON.parse(result.content[0].text);
+    assert.equal(parsed.ok, true);
 
     await client.close();
     await server.close();
