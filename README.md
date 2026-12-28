@@ -146,13 +146,12 @@ Executes an arbitrary command against Google Workspace APIs.
 
 ### Redaction limits
 
-Built-in token redaction is **best effort** and is **not a security boundary**. Known paths that can still return synthetic or real credentials unredacted include:
+Built-in token redaction is **best effort** and is **not a security boundary**. Gmail `raw` messages and `message/rfc822` parts are **withheld by default** (no bypass): raw bytes are dropped before reaching the agent or `gws_result` cache and replaced with a readable notice (use Gmail FULL format for inspected content). Gmail FULL `text/*`, `application/json`, and `+json` parts (including attachments returned inline with MIME metadata) are decoded with `TextDecoder` (`fatal: true`; bare `utf-16` defaults to big-endian without BOM; conflicting or malformed `charset` parameters withhold the part) and withheld as a whole if a credential is found or the charset/bytes are unreadable; clean parts stay byte-exact. Standalone `users.messages.attachments.get` responses return `MessagePartBody` without `mimeType` and are handled only by generic text/JSON redaction. Known limits:
 
-- Gmail `raw` field (RFC 2822 message payload), `application/json` or `message/rfc822` MIME parts, and UTF-16 text parts.
-- HTML obfuscated tokens such as `Bearer&nbsp;SECRET` and `Bearer <b>SECRET</b>`.
-- Secrets inside JSON embedded in a string, a `+read` body, an escaped CLI error, or a Gmail `snippet`.
-- Prefixed output containing JSON after more than 64 non-JSON bracket/brace parse failures (for example, CSS rules).
-- Truncated JSON, `client_secret=SECRET`, `Authorization: Basic SECRET` in errors, and Gmail header objects `{ "name": "Authorization", "value": "Basic SECRET" }`.
+- Opaque binary attachments (for example PDF or images) are not scanned.
+- HTML obfuscation that splits the token value itself across tags (for example `Bearer SE<b>CR</b>ET`) or uses entities other than `&nbsp;`, `&#160;`, and `&#xA0;`.
+- JSON nested deeper than 4 string-encoding layers, double-escaped CLI errors, or truncated JSON with arbitrary nested keys under a sensitive parent object (for example `{"credentials":{"custom":"SECRET`).
+- After more than 64 malformed JSON-like brace/bracket candidates (or excessive failed-scan bytes), prefixed output fails closed and replaces the remainder with `[REDACTED_UNPARSED_CONTENT]`.
 - Docs secrets split across separate `textRun` elements or paragraphs: compact mode redacts the joined text, while `raw: true` and `gws_result` still return the separate unjoined JSON pieces.
 - Docs tokens in a linked run, such as `Bearer [SECRET](url)`, still leak in compact mode because markdown link characters break the token match.
 
