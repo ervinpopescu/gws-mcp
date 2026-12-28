@@ -939,7 +939,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     });
     const text = res.content[0].text;
     assert.ok(!text.includes(secret));
-    assert.ok(text.includes("Bearer [REDACTED_TOKEN]"));
+    assert.ok(text.includes("[part withheld: credential detected]"));
     assert.ok(text.includes('"attachmentId":"att-99"'));
 
     const match = text.match(/gws_result id="([^"]+)"/);
@@ -947,6 +947,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     const raw = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 4000 } });
     assert.ok(!raw.content[0].text.includes(encoded));
     assert.ok(!raw.content[0].text.includes(secret));
+    assert.ok(raw.content[0].text.includes('"withheld":true'));
 
     await client.close();
     await server.close();
@@ -1636,12 +1637,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     assert.deepEqual(failures, []);
   });
 
-  it("should preserve base64url alphabet when input is padded base64url", async () => {
-    // Plaintext produces '-' and '_' and '==' padding in base64url.
-    const plain = "Bearer tok_b64url_123 ??>>??>>";
-    const paddedB64Url = Buffer.from(plain, "utf8").toString("base64url") + "==";
-    assert.ok(paddedB64Url.includes("-") || paddedB64Url.includes("_") || plain.includes("??"));
-    // Craft guaranteed base64url characters with padding:
+  it("should withhold Gmail FULL text parts with invalid UTF-8 bytes", async () => {
     const rawWithUrlChars = Buffer.from([0xfb, 0xff, 0xfe, 0x42, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20, 0x73, 0x65, 0x63, 0x31]);
     const paddedUrlData = `${rawWithUrlChars.toString("base64url")}==`;
     assert.ok(paddedUrlData.includes("-") || paddedUrlData.includes("_"));
@@ -1659,9 +1655,10 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         name: "gws_command",
         arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-b64url" }, raw: true },
       });
-      const outData = JSON.parse(res.content[0].text).payload.body.data;
-      assert.ok(!/[+/]/.test(outData), `expected base64url without + or /, got: ${outData}`);
-      assert.ok(Buffer.from(outData, "base64url").toString("utf8").includes("Bearer [REDACTED_TOKEN]"));
+      const body = JSON.parse(res.content[0].text).payload.body;
+      assert.equal(body.data, undefined);
+      assert.equal(body.withheld, true);
+      assert.equal(body.reason, "unreadable or unsupported charset");
     } finally {
       await client.close();
       await server.close();
@@ -2321,6 +2318,204 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it("should withhold Gmail raw mail (clean, malformed, nested) in compact, raw, and gws_result", async () => {
+    const callG = async (stdout, args) => {
+      const server = createServer({ runner: async () => ({ stdout, stderr: "" }) });
+      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      try { return (await client.callTool({ name: "gws_command", arguments: args })).content[0].text; }
+      finally { await Promise.all([client.close(), server.close()]); }
+    };
+    const cleanRaw = Buffer.from("From: a@example.com\r\nSubject: Lunch\r\n\r\nSee you at noon.").toString("base64url");
+    const malRaw = "!!!not-base64!!!";
+    const getRaw = { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1", format: "raw" } };
+    const compact = await callG(JSON.stringify({ kind: "gmail#message", etag: "e".repeat(120), id: "m1", threadId: "t1", raw: cleanRaw }), getRaw);
+    assert.ok(!compact.includes(cleanRaw) && compact.includes("withheld") && compact.includes('"threadId":"t1"'));
+    const idMatch = /gws_result id="([^"]+)"/.exec(compact);
+    assert.ok(idMatch, `expected gws_result id in ${compact}`);
+    const server = createServer({ runner: async () => ({ stdout: JSON.stringify({ kind: "gmail#message", etag: "e".repeat(120), id: "m1", threadId: "t1", raw: cleanRaw }), stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = (await client.callTool({ name: "gws_command", arguments: getRaw })).content[0].text;
+      const cid = /gws_result id="([^"]+)"/.exec(res)?.[1];
+      assert.ok(cid);
+      const cached = (await client.callTool({ name: "gws_result", arguments: { id: cid, limit: 4000 } })).content[0].text;
+      assert.ok(!cached.includes(cleanRaw) && cached.includes('"withheld":true'));
+    } finally { await Promise.all([client.close(), server.close()]); }
+
+    const rawOut = JSON.parse(await callG(JSON.stringify({ id: "m1", threadId: "t1", raw: cleanRaw }), { ...getRaw, raw: true }));
+    assert.equal(rawOut.raw, undefined);
+    assert.equal(rawOut.withheld, true);
+    assert.equal(rawOut.threadId, "t1");
+    assert.ok(rawOut.notice.includes("withheld"));
+
+    const malOut = JSON.parse(await callG(JSON.stringify({ id: "m-mal", raw: malRaw }), { ...getRaw, raw: true }));
+    assert.equal(malOut.raw, undefined);
+    assert.equal(malOut.withheld, true);
+
+    const threadOut = JSON.parse(await callG(JSON.stringify({ id: "th1", messages: [{ id: "m2", raw: cleanRaw }] }), { service: "gmail", resource: "users", subResource: "threads", method: "get", params: { userId: "me", id: "th1" }, raw: true }));
+    assert.equal(threadOut.messages[0].raw, undefined);
+    assert.equal(threadOut.messages[0].withheld, true);
+  });
+
+  it("should inspect Gmail FULL parts, withhold bad/rfc822/unreadable parts, and keep alt notices separate", async () => {
+    const s = "SYNTH_FULL_2";
+    const jsonEnc = Buffer.from(JSON.stringify({ access_token: s })).toString("base64url");
+    const rfcEnc = Buffer.from("From: a@example.com\r\n\r\nClean nested").toString("base64url");
+    const beNoBom = Buffer.from(`Bearer ${s}`, "utf16le"); beNoBom.swap16();
+    const badUtf8 = Buffer.from([0xc3, 0x28]).toString("base64url");
+    const cleanPlain = Buffer.from("Plain clean body").toString("base64url");
+    const secretHtml = Buffer.from(`<p>Bearer ${s}</p>`).toString("base64url");
+    const cleanPdf = Buffer.from("%PDF-1.4").toString("base64url");
+    const apiB64 = Buffer.from(Buffer.from(`Bearer ${s}`).toString("base64")).toString("base64url");
+    const msg = JSON.stringify({
+      id: "m-full",
+      payload: {
+        mimeType: "multipart/mixed",
+        headers: [{ name: "Subject", value: "Our basic plan" }, { name: "Authorization", value: `Basic ${s}` }],
+        parts: [
+          {
+            mimeType: "multipart/alternative",
+            parts: [
+              { mimeType: "text/plain", body: { data: cleanPlain, size: 16 } },
+              { mimeType: "text/html", body: { data: secretHtml, size: 10 + s.length } },
+            ],
+          },
+          { mimeType: "application/json", filename: "c.json", body: { data: jsonEnc, size: 20 } },
+          { mimeType: "message/rfc822", body: { data: rfcEnc, size: 30 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset=UTF-16" }], body: { data: beNoBom.toString("base64url"), size: beNoBom.length } },
+          { mimeType: "text/plain", body: { data: badUtf8, size: 2 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset=bogus-cs" }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: 'text/plain; name="note-charset=utf-8.txt"; charset=UTF-16LE' }], body: { data: Buffer.from(`Bearer ${s}`, "utf16le").toString("base64url"), size: 20 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: 'text/plain; name="a;charset=utf-8.txt"; charset="UTF-16LE"' }], body: { data: Buffer.from(`Bearer ${s}`, "utf16le").toString("base64url"), size: 20 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset=utf-8; charset=utf-16le" }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset" }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset; name=note.txt" }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: "text/plain; charset utf-16le" }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Type", value: `text/plain${";x".repeat(5000)}; format=flowed` }], body: { data: cleanPlain, size: 16 } },
+          { mimeType: "text/plain", headers: [{ name: "Content-Transfer-Encoding", value: "base64" }], body: { data: apiB64, size: 20 } },
+          { mimeType: "application/pdf", filename: "a.pdf", body: { data: cleanPdf, size: 8 } },
+        ],
+      },
+    });
+    const server = createServer({ runner: async () => ({ stdout: msg, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const compactText = (await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-full" } } })).content[0].text;
+      const compactJson = JSON.parse(compactText.slice(compactText.indexOf("\n") + 1));
+      const raw = JSON.parse((await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-full" }, raw: true } })).content[0].text);
+      assert.ok(!compactText.includes(s));
+      assert.equal(compactJson.body, `Plain clean body\n\nPlain clean body\n\n${Buffer.from(apiB64, "base64url").toString("utf8")}`);
+      assert.ok(compactJson.withheldParts.length >= 10);
+      assert.ok(compactJson.attachments.some((a) => a.filename === "c.json" && a.withheld === true));
+      const cid = /gws_result id="([^"]+)"/.exec(compactText)?.[1];
+      assert.ok(cid);
+      const cached = (await client.callTool({ name: "gws_result", arguments: { id: cid, limit: 10000 } })).content[0].text;
+      assert.ok(!cached.includes(s) && cached.includes("withheld"));
+      assert.equal(raw.payload.headers[1].value, "[REDACTED_SENSITIVE_VALUE]");
+      assert.equal(raw.payload.parts[0].parts[0].body.data, cleanPlain);
+      assert.equal(raw.payload.parts[0].parts[1].body.withheld, true);
+      for (const idx of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+        assert.equal(raw.payload.parts[idx].body.data, undefined);
+        assert.equal(raw.payload.parts[idx].body.withheld, true);
+        assert.equal(raw.payload.parts[idx].body.size, 0);
+      }
+      assert.equal(raw.payload.parts[12].body.data, cleanPlain);
+      assert.equal(raw.payload.parts[13].body.data, apiB64);
+      assert.equal(raw.payload.parts[14].body.data, cleanPdf);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
+  it("should redact HTML Bearer tokens (incl. >512-char href, İ, and short lowercase), Proxy-Authorization, and short Basic creds", async () => {
+    const synth = "SYNTH_TOK_3";
+    const longUrl = "https://example.com/" + "a".repeat(600);
+    for (const sample of [
+      `Bearer&nbsp;${synth}`,
+      `Bearer&#160;${synth}`,
+      `Bearer <b>${synth}</b>`,
+      `Bearer<span title="2 > 1">${synth}</span>`,
+      `Bearer<wbr/>${synth}`,
+      `Bearer<a href="${longUrl}">${synth}</a>`,
+      `İ Bearer ${synth}`,
+      `<b>Bearer</b> <b>${synth}</b>`,
+      `Bearer secret`,
+      `Bearer abcdef`,
+      `Bearer of`,
+      `Bearer of.`,
+      `Bearer of\nNext`,
+      `Authorization: Bearer of news`,
+      `Authorization: Bearer abc`,
+      `Proxy-Authorization: Bearer mytoken`,
+      `Proxy-Authorization: Basic Zm9v`,
+      `Proxy-Authorization: Basic ${synth}`,
+      `Error: Authorization: Basic ${synth}`,
+      `Error: Authorization: Basic dXNlcjpwYXNz`,
+      `Error: Authorization: Basic Zm9v`,
+      `Error: Authorization: Basic secret`,
+    ]) {
+      const out = redactSensitiveInfo(sample);
+      assert.ok(out.includes("[REDACTED_TOKEN]") && !out.includes(synth) && !out.includes("Zm9v") && !out.includes("secret") && !out.includes("abcdef") && !out.includes("mytoken"), `failed: ${sample.slice(0, 40)} -> ${out}`);
+      assert.equal(redactSensitiveInfo(out), out);
+    }
+    assert.ok(!redactSensitiveInfo(JSON.stringify({ "proxy-authorization": "Basic Zm9v" })).includes("Zm9v"));
+    const pMsg = JSON.stringify({ id: "m-px", payload: { headers: [{ name: "Proxy-Authorization", value: "Basic Zm9v" }], mimeType: "text/plain", body: { data: Buffer.from("clean").toString("base64url"), size: 5 } } });
+    const server = createServer({ runner: async () => ({ stdout: pMsg, stderr: "" }) });
+    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const rawText = (await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-px" }, raw: true } })).content[0].text;
+      assert.ok(!rawText.includes("Zm9v"), `Proxy-Authorization leaked: ${rawText}`);
+      assert.equal(JSON.parse(rawText).payload.headers[0].value, "[REDACTED_SENSITIVE_VALUE]");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+    for (const clean of [
+      "Upgrade to our basic plan or contact Basic auth support.",
+      "Authorization: Basic Authentication.",
+      "Authorization: Basic Authentication",
+      "Proxy-Authorization: Basic Authentication.",
+      "<b>bearer</b> of news",
+      "bearer of news",
+      "<p>The Ring Bearer</p><p>Next</p><td>End Bearer</td><td>Cell</td>",
+      "bearer<a " + "/><a ".repeat(1000) + "!",
+    ]) {
+      assert.equal(redactSensitiveInfo(clean), clean);
+    }
+  });
+
+  it("should redact embedded/escaped/truncated JSON, keep 65 logs/CSS intact, preserve CRLF, and hide capped stderr", async () => {
+    const s = "SYNTH_JSON_4";
+    const inner = JSON.stringify({ access_token: s });
+    assert.ok(!redactSensitiveInfo(JSON.stringify({ body: inner, snippet: inner })).includes(s));
+    assert.ok(!redactSensitiveInfo(`CLI error: payload=\"${inner.replaceAll('"', '\\"')}\"`).includes(s));
+    assert.ok(!redactSensitiveInfo(`Error: "{\n  \"credentials\": {\n    \"nested\": \"${s}\"\n  }\n}"`).includes(s));
+    assert.ok(!redactSensitiveInfo(`prefix [{"credentials":{"custom":"${s}"}}]`).includes(s));
+    assert.ok(!redactSensitiveInfo(`.a{ "x":; }`.repeat(80) + ` {"credentials":{"nested":"${s}"}}`).includes(s));
+    assert.ok(!redactSensitiveInfo(`Error: {"access_token":"${s}`).includes(s));
+    assert.ok(!redactSensitiveInfo(`Error: {\"client_secret\":\"${s}`).includes(s));
+    assert.equal(redactSensitiveInfo(`Error: client_secret=${s}&grant_type=refresh_token`), "Error: client_secret=[REDACTED_SENSITIVE_VALUE]&grant_type=refresh_token");
+    assert.ok(!redactSensitiveInfo(`Error: client_secret=[REDACTED_SENSITIVE_VALUE]${s}`).includes(s));
+    const css = ".a{ color:red }".repeat(80);
+    assert.ok(!redactSensitiveInfo(`${css} {"credentials":{"nested":"${s}"}}`).includes(s));
+    const logs = "[2026 Jul 10 12:00:00] ok\n".repeat(65) + "tail kept";
+    assert.equal(redactSensitiveInfo(logs), logs);
+    const attrs = '[type="text"] '.repeat(65) + "Hello world!";
+    assert.equal(redactSensitiveInfo(attrs), attrs);
+    assert.equal(redactSensitiveInfo('{"a":1}\r\n{"b":2}\r\n'), '{"a":1}\r\n{"b":2}\r\n');
+    await assert.rejects(
+      () => runCommand("node", ["-e", `process.stderr.write('{"credentials":{"nested":"${s}${"x".repeat(2000)}"}}'); process.exit(1)`], { maxBufferSize: 64 }),
+      (err) => !err.message.includes(s) && err.message.includes("truncated"),
+    );
   });
 });
 

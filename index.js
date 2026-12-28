@@ -77,12 +77,12 @@ const { version } = createRequire(import.meta.url)("./package.json");
 /** @typedef {{ rawText: string, value?: undefined, omitted: string, redactJoined?: boolean } | { rawText?: undefined, value: unknown, omitted: string, redactJoined?: undefined }} CompactedResult */
 /** @typedef {{ type: "object", expect: "key" | "colon" | "value" | "comma", sensitive: boolean } | { type: "array" }} JsonStackFrame */
 /** @typedef {{ href: string, firstNonWs: number, lastNonWs: number, firstChunkIdx: number, firstChunkOffset: number }} HtmlLinkFrame */
-/** @typedef {{ kind: "plain", text: string, bytes: number } | { kind: "html", data: string, bytes: number, text?: string }} MailLeaf */
+/** @typedef {{ kind: "plain", text: string, bytes: number } | { kind: "html", data: string, headers?: unknown, bytes: number, text?: string }} MailLeaf */
 /** @typedef {{ kind?: undefined, bodies: Array<MailLeaf | MailBranch>, hasPlain: boolean, hasHtml: boolean, isMixed: boolean } | { kind: "alt", branches: MailBranch[], hasPlain: false, hasHtml: boolean, isMixed: false }} MailBranch */
 /** @typedef {{ branches: MailBranch[] }} MailHolder */
 /** @typedef {{ kind: "visit", part: unknown, target: MailHolder } | { kind: "finish", isAlt: boolean, isMixed: boolean, branches: MailBranch[], parent: MailHolder }} MailFrame */
 /** @typedef {{ filename: string, mimeType: unknown, size?: unknown, attachmentId?: unknown }} MailAttachment */
-/** @typedef {{ bodies: string[], attachments: MailAttachment[], skippedMimeTypes: Set<string>, omittedAltBodies: string[], hasHtmlDuplicate: boolean, hasRawBase64: boolean }} MailExtraction */
+/** @typedef {{ bodies: string[], attachments: MailAttachment[], withheld: string[], skippedMimeTypes: Set<string>, omittedAltBodies: string[], hasHtmlDuplicate: boolean, hasRawBase64: boolean }} MailExtraction */
 /** @typedef {{ ok: boolean, index: number, text: string, omitted: boolean, bytes: number, rawEncoded: string | null }} BatchItem */
 /** @typedef {import("node:child_process").ChildProcessByStdio<null, import("node:stream").Readable, import("node:stream").Readable>} SpawnedProcess */
 
@@ -114,8 +114,25 @@ const IDENTIFIER_REGEX = /^(?:\+[a-zA-Z0-9_-]+|[a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
 const FLAG_NAME_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const ENDPOINT_REGEX =
   /^[a-zA-Z0-9]+(?:\.[a-zA-Z0-9_-]+)*(?:\+[a-zA-Z0-9_-]+)?$/;
-const SENSITIVE_KEY_REGEX =
-  /^(?:credentials?|authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token)$/i;
+const SENSITIVE_KEY_SOURCE =
+  "credentials?|(?:proxy[_-]?)?authorization|auth|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth(?:[_-]?2)?[_-]?token|api[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|secret|cookie|session[_-]?token|token";
+const SENSITIVE_KEY_REGEX = new RegExp(`^(?:${SENSITIVE_KEY_SOURCE})$`, "i");
+const TRUNCATED_JSON_KV_REGEX = new RegExp(
+  `(\\\\"|")(${SENSITIVE_KEY_SOURCE})\\1(\\s*:\\s*)(\\\\"|")((?:\\\\\\\\\\\\"|\\\\.|(?!\\4)[^\\\\])*)`,
+  "gi",
+);
+const MAX_STRING_JSON_DEPTH = 4;
+const BEARER_WORD_REGEX = /bearer/gi;
+const WITHHELD_REASON_CRED = "credential detected";
+const RAW_WITHHELD_NOTICE = "Raw Gmail message withheld by default (use Gmail FULL format for inspected output).";
+const PROSE_BASIC_WORD_REGEX =
+  /^(?:Authentication|Auth|Access|Credentials?|Scheme|Header|Mode|Flow|Type|Required|Supported|Enabled|Disabled|Only|Plan|Tier|Support)$/i;
+const INLINE_HTML_TAG_NAMES = new Set([
+  "b", "i", "u", "s", "em", "strong", "span", "code", "font", "mark", "small", "sub", "sup", "a", "wbr",
+]);
+const TOKEN_CHAR_REGEX = /[a-zA-Z0-9_\-.~+/=]/;
+const HTML_NBSP_REGEX = /^&(?:nbsp|#160|#x0*a0);/i;
+const AUTH_PREFIX_REGEX = /\b(?:proxy-)?auth(?:orization)?\s*[:=]\s*["']?$/i;
 
 // Verified against gws 0.22.5 source: helpers that honor --dry-run / --sanitize.
 const DRY_RUN_HELPERS = new Set([
@@ -160,24 +177,99 @@ function validateFilePath(paramName, filePath) {
 const CANONICAL_REDACTED_VALUE_REGEX =
   /^(?:\[REDACTED_(?:OAUTH_TOKEN|API_KEY|PRIVATE_KEY|SENSITIVE_VALUE|TOKEN)\]|Bearer\s+\[REDACTED_TOKEN\])$/;
 
+/** @param {string} val @returns {string} */
+function redactSensitiveValue(val) {
+  const r = redactTextTokens(val);
+  return CANONICAL_REDACTED_VALUE_REGEX.test(r) ? r : "[REDACTED_SENSITIVE_VALUE]";
+}
+
+/** @param {string} s @returns {string} */
+function trimTrailingDots(s) {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === ".") end -= 1;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+/** @param {string} text @returns {string} */
+function redactBearerTokens(text) {
+  let out = "", cursor = 0, tagScanLeft = Math.max(65536, text.length), match;
+  BEARER_WORD_REGEX.lastIndex = 0;
+  while ((match = BEARER_WORD_REGEX.exec(text)) !== null) {
+    let j = match.index + match[0].length, sawSep = false;
+    while (j < text.length) {
+      if (/\s/.test(text[j])) { sawSep = true; j += 1; continue; }
+      const nbsp = text[j] === "&" ? HTML_NBSP_REGEX.exec(text.slice(j, j + 10)) : null;
+      if (nbsp) { sawSep = true; j += nbsp[0].length; continue; }
+      const nm = text[j] === "<" && tagScanLeft > 0 ? /^\/?([a-zA-Z][a-zA-Z0-9]*)/.exec(text.slice(j + 1, j + 16)) : null;
+      const after = nm ? text[j + 1 + nm[0].length] : "";
+      if (nm && INLINE_HTML_TAG_NAMES.has(nm[1].toLowerCase()) && (!after || /[\s>/]/.test(after))) {
+        const limit = Math.min(text.length, j + tagScanLeft), end = findHtmlTagEnd(text, j, limit);
+        tagScanLeft -= (end === -1 ? limit : end + 1) - j;
+        if (end !== -1) { sawSep = true; j = end + 1; continue; }
+      }
+      break;
+    }
+    if (!sawSep || j >= text.length || !TOKEN_CHAR_REGEX.test(text[j])) continue;
+    let tokEnd = j;
+    while (tokEnd < text.length && TOKEN_CHAR_REGEX.test(text[tokEnd])) tokEnd += 1;
+    const rawTok = text.slice(j, tokEnd);
+    const tok = trimTrailingDots(rawTok);
+    const hasAuth = AUTH_PREFIX_REGEX.test(text.slice(Math.max(0, match.index - 48), match.index));
+    let k = tokEnd;
+    while (k < text.length && (text[k] === " " || text[k] === "\t")) k += 1;
+    const isOfProse = !hasAuth && rawTok === "of" && k > tokEnd && /[a-zA-Z]/.test(text[k] || "");
+    if (tok && !isOfProse) {
+      out += `${text.slice(cursor, j)}[REDACTED_TOKEN]`;
+      cursor = BEARER_WORD_REGEX.lastIndex = tokEnd;
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
 /**
  * @param {string} text
  * @returns {string}
  */
 function redactTextTokens(text) {
   if (typeof text !== "string" || !text) return text;
-  return (
+  const bearerRedacted = redactBearerTokens(
     text
       // Google OAuth access tokens (ya29.*, including multi-dot ya29.c.*)
       .replace(/ya29\.[a-zA-Z0-9_.-]+/g, "[REDACTED_OAUTH_TOKEN]")
       // Google API keys (AIzaSy...)
-      .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_API_KEY]")
-      // Bearer authorization tokens in header or plain text
-      .replace(/(Bearer\s+)([a-zA-Z0-9_\-.~+/=]+)/gi, "$1[REDACTED_TOKEN]")
+      .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED_API_KEY]"),
+  );
+  return (
+    bearerRedacted
+      // [Proxy-]Authorization: Basic <credential> (skip prose like "Basic Authentication.")
+      .replace(
+        /((?:Proxy-)?Authorization\s*[:=]\s*Basic\s+)([a-zA-Z0-9_\-.~+/=]+)/gi,
+        (match, prefix, tok) => {
+          const clean = trimTrailingDots(tok);
+          return !clean || PROSE_BASIC_WORD_REGEX.test(clean) ? match : `${prefix}[REDACTED_TOKEN]`;
+        },
+      )
       // Private keys (including PKCS#8 "PRIVATE KEY" and typed keys like "RSA PRIVATE KEY")
       .replace(
         /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S])*?-----END (?:[A-Z]+ )*PRIVATE KEY-----/g,
         "[REDACTED_PRIVATE_KEY]",
+      )
+      // Sensitive key/value pairs in truncated or unparsed JSON (unescaped or escaped quotes)
+      .replace(TRUNCATED_JSON_KV_REGEX, (match, kq, key, sep, vq, val) => {
+        if (!val || CANONICAL_REDACTED_VALUE_REGEX.test(val)) return match;
+        return `${kq}${key}${kq}${sep}${vq}[REDACTED_SENSITIVE_VALUE]`;
+      })
+      // client_secret=<val> in query strings or CLI errors
+      .replace(
+        /(\bclient[_-]?secret\s*[:=]\s*["']?)(\[REDACTED_[A-Z_]+\][^\s&"',;}]+|[^\s&"',;}\]]+)/gi,
+        (match, prefix, _val, offset, str) => {
+          const start = offset + prefix.length;
+          const rest = str.slice(start, start + 64);
+          if (/^(?:\[REDACTED_(?:OAUTH_TOKEN|API_KEY|PRIVATE_KEY|SENSITIVE_VALUE|TOKEN)\]|Bearer\s+\[REDACTED_TOKEN\])(?:$|[\s&"',;}\]])/.test(rest)) {
+            return match;
+          }
+          return `${prefix}[REDACTED_SENSITIVE_VALUE]`;
+        },
       )
   );
 }
@@ -231,9 +323,10 @@ function skipJsonValue(text, start) {
 
 /**
  * @param {string} text
+ * @param {number} [depth]
  * @returns {string}
  */
-function redactJsonText(text) {
+function redactJsonText(text, depth = 0) {
   /** @type {string[]} */
   const parts = [];
   /** @type {JsonStackFrame[]} */
@@ -253,13 +346,7 @@ function redactJsonText(text) {
       const valEnd = skipJsonValue(text, i);
       const rawVal = text.slice(i, valEnd);
       if (ch === '"') {
-        const decoded = JSON.parse(rawVal);
-        const tokenRedacted = redactTextTokens(decoded);
-        parts.push(
-          CANONICAL_REDACTED_VALUE_REGEX.test(tokenRedacted)
-            ? JSON.stringify(tokenRedacted)
-            : '"[REDACTED_SENSITIVE_VALUE]"',
-        );
+        parts.push(JSON.stringify(redactSensitiveValue(JSON.parse(rawVal))));
       } else if (rawVal === "null") {
         parts.push(rawVal);
       } else {
@@ -316,7 +403,12 @@ function redactJsonText(text) {
         parts.push(keyRedacted !== key ? JSON.stringify(keyRedacted) : rawStr);
       } else {
         const decoded = JSON.parse(rawStr);
-        const tokenRedacted = redactTextTokens(decoded);
+        const tokenRedacted =
+          depth < MAX_STRING_JSON_DEPTH &&
+          typeof decoded === "string" &&
+          (decoded.includes("{") || decoded.includes("["))
+            ? redactSensitiveInfoInternal(decoded, depth + 1)
+            : redactTextTokens(decoded);
         parts.push(tokenRedacted !== decoded ? JSON.stringify(tokenRedacted) : rawStr);
         if (top && top.type === "object" && top.expect === "value") {
           top.expect = "comma";
@@ -336,42 +428,120 @@ function redactJsonText(text) {
   return parts.join("");
 }
 
+/** @param {string} text @param {number} start @returns {number} */
+function skipEscapedJsonObject(text, start) {
+  let depth = 0, inStr = false;
+  for (let i = start; i < text.length; i += 1) {
+    if (inStr) {
+      if (text[i] === "\\") {
+        let bs = 0;
+        while (text[i + bs] === "\\") bs += 1;
+        // Single-layer escaping: 1 or 5 backslashes before " closes the string; 3 is an escaped quote.
+        if (text[i + bs] === '"' && bs % 4 === 1) { inStr = false; i += bs; }
+        else i += bs - 1;
+      }
+      continue;
+    }
+    if (text[i] === "\\" && text[i + 1] === '"') { inStr = true; i += 1; }
+    else if (text[i] === "{") depth += 1;
+    else if (text[i] === "}" && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+
 /**
  * @param {string} text
+ * @param {number} [depth]
  * @returns {string}
  */
-function redactEmbeddedJson(text) {
+/** @param {string} text @param {number} j @returns {boolean} */
+function isJsonArrayStart(text, j) {
+  const ch = text[j];
+  if (ch === "{" || ch === "[" || ch === '"' || ch === "]") return true;
+  const delim = (/** @type {number} */ p) => { while (p < text.length && /\s/.test(text[p])) p += 1; return text[p] === "," || text[p] === "]"; };
+  if (text.startsWith("true", j) || text.startsWith("null", j)) return delim(j + 4);
+  if (text.startsWith("false", j)) return delim(j + 5);
+  const digits = (/** @type {number} */ p) => { while (text[p] >= "0" && text[p] <= "9") p += 1; return p; };
+  let k = ch === "-" ? j + 1 : j;
+  if (text[k] === "0") k += 1; else if (text[k] >= "1" && text[k] <= "9") k = digits(k); else return false;
+  if (text[k] === ".") { const e = digits(k + 1); if (e === k + 1) return false; k = e; }
+  if (text[k] === "e" || text[k] === "E") { const s = k + (text[k + 1] === "+" || text[k + 1] === "-" ? 2 : 1), e = digits(s); if (e === s) return false; k = e; }
+  return delim(k);
+}
+
+/** @param {string} text @param {number} [depth] @returns {string} */
+function redactEmbeddedJson(text, depth = 0) {
   /** @type {string[]} */
   const parts = [];
   let cursor = 0;
   let i = 0;
   let failedParses = 0;
+  let failedScanChars = 0;
   const maxFailedParses = 64;
+  const maxFailedScanChars = Math.max(65536, text.length);
+
+  const failClosed = (/** @type {number} */ at) => {
+    if (at > cursor) parts.push(redactTextTokens(text.slice(cursor, at)));
+    parts.push("[REDACTED_UNPARSED_CONTENT]");
+    return parts.join("");
+  };
+  const overBudget = () => failedParses >= maxFailedParses || failedScanChars >= maxFailedScanChars;
 
   while (i < text.length) {
     const ch = text[i];
-    if ((ch === "{" || ch === "[") && failedParses < maxFailedParses) {
-      const next = text[i + 1];
-      const looksLikeJson = ch === "{"
-        ? next !== undefined && /[\s"}]/.test(next)
-        : next !== undefined && /[\s\[{"0-9tfn\-\]]/.test(next);
+    if (ch === '"' && depth < MAX_STRING_JSON_DEPTH && (text[i + 1] === "{" || text[i + 1] === "[") && text[i + 2] === "\\") {
+      if (overBudget()) return failClosed(i);
+      const end = readJsonStringEnd(text, i);
+      if (end > i + 1 && text[end - 1] === '"') {
+        try {
+          const inner = JSON.parse(text.slice(i, end));
+          if (typeof inner === "string") {
+            const redacted = redactSensitiveInfoInternal(inner, depth + 1);
+            if (redacted !== inner) {
+              if (i > cursor) parts.push(redactTextTokens(text.slice(cursor, i)));
+              parts.push(JSON.stringify(redacted));
+              cursor = end;
+            }
+            i = end;
+            continue;
+          }
+        } catch {
+          failedParses += 1;
+          failedScanChars += end - i;
+        }
+      } else {
+        failedParses += 1;
+        failedScanChars += end - i;
+      }
+    }
+    if (ch === "{" || ch === "[") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j += 1;
+      const first = text[j];
+      const isEscapedObj = ch === "{" && first === "\\" && /["nrt]/.test(text[j + 1] || "");
+      const looksLikeJson = ch === "{" ? first === '"' || first === "}" || isEscapedObj : isJsonArrayStart(text, j);
       if (looksLikeJson) {
-        const end = skipJsonValue(text, i);
+        if (overBudget()) return failClosed(i);
+        const end = isEscapedObj ? skipEscapedJsonObject(text, i) : skipJsonValue(text, i);
         const closeChar = ch === "{" ? "}" : "]";
         if (end > i + 1 && end <= text.length && text[end - 1] === closeChar) {
           const candidate = text.slice(i, end);
           try {
-            JSON.parse(candidate);
+            const unescaped = isEscapedObj ? JSON.parse(`"${candidate}"`) : candidate;
+            JSON.parse(unescaped);
             if (i > cursor) parts.push(redactTextTokens(text.slice(cursor, i)));
-            parts.push(redactJsonText(candidate));
+            const redacted = redactJsonText(unescaped, depth);
+            parts.push(isEscapedObj ? JSON.stringify(redacted).slice(1, -1) : redacted);
             cursor = end;
             i = end;
             continue;
           } catch {
             failedParses += 1;
+            failedScanChars += end - i;
           }
         } else {
           failedParses += 1;
+          failedScanChars += end - i;
         }
       }
     }
@@ -384,25 +554,24 @@ function redactEmbeddedJson(text) {
 }
 
 /**
- * Redacts sensitive tokens (OAuth access tokens, API keys, private keys, auth headers)
- * from text, JSON, NDJSON, or prefixed CLI output without corrupting nested JSON.
- *
  * @param {string} text
+ * @param {number} depth
  * @returns {string}
  */
-export function redactSensitiveInfo(text) {
+function redactSensitiveInfoInternal(text, depth) {
   if (typeof text !== "string" || !text) return text;
 
   const trimmed = text.trim();
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
       JSON.parse(trimmed);
-      return redactJsonText(text);
+      return redactJsonText(text, depth);
     } catch {
-      const lines = text.split(/\r?\n/);
+      const lines = text.split(/(\r?\n)/);
       if (lines.length > 1) {
-        const allJson = lines.every((line) => {
-          const t = line.trim();
+        const allJson = lines.every((part, idx) => {
+          if (idx % 2 === 1) return true;
+          const t = part.trim();
           if (!t) return true;
           try {
             JSON.parse(t);
@@ -412,19 +581,98 @@ export function redactSensitiveInfo(text) {
           }
         });
         if (allJson) {
-          return lines.map((line) => (line.trim() ? redactJsonText(line) : line)).join("\n");
+          return lines
+            .map((part, idx) => (idx % 2 === 1 || !part.trim() ? part : redactJsonText(part, depth)))
+            .join("");
         }
       }
     }
   }
 
-  return redactEmbeddedJson(text);
+  return redactEmbeddedJson(text, depth);
 }
 
 /**
- * @param {unknown} data
- * @returns {boolean}
+ * Redacts sensitive tokens (OAuth access tokens, API keys, private keys, auth headers)
+ * from text, JSON, NDJSON, or prefixed CLI output without corrupting nested JSON.
+ *
+ * @param {string} text
+ * @returns {string}
  */
+export function redactSensitiveInfo(text) {
+  return redactSensitiveInfoInternal(text, 0);
+}
+
+/** @param {string} m @returns {boolean} */
+const isTextMime = (m) => m.startsWith("text/") || m === "application/json" || m.endsWith("+json");
+
+/** @param {unknown} headers @returns {string | null} */
+function extractContentTypeCharset(headers) {
+  if (!Array.isArray(headers)) return "utf-8";
+  let found = "";
+  for (const h of headers) {
+    if (!h || typeof h !== "object" || String(h.name || "").toLowerCase() !== "content-type") continue;
+    const val = String(h.value || "");
+    let i = val.indexOf(";");
+    while (i !== -1 && i < val.length) {
+      i += 1;
+      while (i < val.length && /\s/.test(val[i])) i += 1;
+      let k = i;
+      while (k < val.length && val[k] !== "=" && val[k] !== ";") k += 1;
+      if (k === val.length || val[k] === ";") {
+        if (/^charset(?=$|[^a-z0-9_-])/.test(val.slice(i, k).trim().toLowerCase())) return null;
+        i = k;
+        continue;
+      }
+      const param = val.slice(i, k).trim().toLowerCase();
+      let j = k + 1;
+      while (j < val.length && /\s/.test(val[j])) j += 1;
+      let pVal = "";
+      if (val[j] === '"') {
+        j += 1;
+        while (j < val.length && val[j] !== '"') {
+          if (val[j] === "\\" && j + 1 < val.length) { pVal += val[j + 1]; j += 2; continue; }
+          pVal += val[j];
+          j += 1;
+        }
+        if (val[j] !== '"') return null;
+        j += 1;
+        i = val.indexOf(";", j);
+      } else {
+        const end = val.indexOf(";", j);
+        pVal = val.slice(j, end === -1 ? val.length : end).trim();
+        i = end;
+      }
+      if (param === "charset") {
+        const norm = pVal.toLowerCase();
+        if (!norm || (found && found !== norm)) return null;
+        found = norm;
+      }
+    }
+  }
+  return found || "utf-8";
+}
+
+/** @param {Buffer} buf @param {unknown} headers @returns {{ text: string, supported: boolean }} */
+function decodeMailPart(buf, headers) {
+  const bom = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe ? "utf-16le"
+    : buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff ? "utf-16be"
+    : buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? "utf-8" : "";
+  const declared = extractContentTypeCharset(headers);
+  if (declared === null) return { text: "", supported: false };
+  const raw = bom || declared;
+  const label = raw === "utf-16" || raw === "utf16" ? "utf-16be" : raw; // RFC 2781 default without BOM.
+  try { return { text: new TextDecoder(label, { ignoreBOM: true, fatal: true }).decode(buf), supported: true }; }
+  catch { return { text: "", supported: false }; }
+}
+
+/** @param {Record<string, unknown>} body @param {string} reason */
+function withholdBody(body, reason) {
+  delete body.data;
+  Object.assign(body, { size: 0, withheld: true, reason });
+}
+
+/** @param {unknown} data @returns {boolean} */
 function redactGmailEncodedParts(data) {
   let changed = false;
   /** @type {unknown[]} */
@@ -432,32 +680,33 @@ function redactGmailEncodedParts(data) {
   while (stack.length) {
     const node = stack.pop();
     if (!node || typeof node !== "object") continue;
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i -= 1) stack.push(node[i]);
-      continue;
+    if (Array.isArray(node)) { for (let i = node.length - 1; i >= 0; i -= 1) stack.push(node[i]); continue; }
+    const rec = /** @type {Record<string, unknown>} */ (node);
+    if (typeof rec.name === "string" && SENSITIVE_KEY_REGEX.test(rec.name.trim()) && typeof rec.value === "string" && rec.value && !CANONICAL_REDACTED_VALUE_REGEX.test(rec.value)) {
+      rec.value = redactSensitiveValue(rec.value);
+      changed = true;
     }
-    const rec = /** @type {Record<string, unknown>} */ (node); // Narrowed non-null, non-array object above.
-    const body = rec.body && typeof rec.body === "object"
-      ? /** @type {Record<string, unknown>} */ (rec.body)
-      : null;
-    if (
-      typeof rec.mimeType === "string" &&
-      rec.mimeType.toLowerCase().startsWith("text/") &&
-      body &&
-      typeof body.data === "string" &&
-      body.data.length > 0
-    ) {
-      const enc = /[+/]/.test(body.data) ? "base64" : "base64url";
-      const decoded = Buffer.from(body.data, enc).toString("utf8");
-      const redacted = redactSensitiveInfo(decoded);
-      if (redacted !== decoded) {
-        body.data = Buffer.from(redacted, "utf8").toString(enc);
+    if (typeof rec.raw === "string") {
+      delete rec.raw;
+      Object.assign(rec, { withheld: true, notice: RAW_WITHHELD_NOTICE });
+      changed = true;
+    }
+    const body = rec.body && typeof rec.body === "object" ? /** @type {Record<string, unknown>} */ (rec.body) : null;
+    if (typeof rec.mimeType === "string" && body && typeof body.data === "string" && body.data) {
+      const mime = rec.mimeType.split(";", 1)[0].trim().toLowerCase();
+      if (mime === "message/rfc822") {
+        withholdBody(body, "message/rfc822 part withheld by default");
         changed = true;
+      } else if (isTextMime(mime)) {
+        const buf = Buffer.from(body.data, /[+/]/.test(body.data) ? "base64" : "base64url");
+        const { text, supported } = decodeMailPart(buf, rec.headers);
+        if (!supported || redactSensitiveInfo(text) !== text) {
+          withholdBody(body, supported ? WITHHELD_REASON_CRED : "unreadable or unsupported charset");
+          changed = true;
+        }
       }
     }
-    for (const val of Object.values(rec)) {
-      if (val && typeof val === "object") stack.push(val);
-    }
+    for (const val of Object.values(rec)) if (val && typeof val === "object") stack.push(val);
   }
   return changed;
 }
@@ -851,21 +1100,24 @@ function createResultStore() {
 
 /**
  * @param {string} data
+ * @param {unknown} [headers]
  * @returns {string}
  */
-function decodeBase64Url(data) {
+function decodeBase64Part(data, headers) {
   if (typeof data !== "string" || !data) return "";
-  return Buffer.from(data, "base64url").toString("utf8");
+  const enc = /[+/]/.test(data) ? "base64" : "base64url";
+  return decodeMailPart(Buffer.from(data, enc), headers).text;
 }
 
 /**
  * @param {string} html
  * @param {number} start
+ * @param {number} [limit]
  * @returns {number}
  */
-function findHtmlTagEnd(html, start) {
+function findHtmlTagEnd(html, start, limit = html.length) {
   let quote = null;
-  for (let i = start + 1; i < html.length; i += 1) {
+  for (let i = start + 1; i < limit; i += 1) {
     const ch = html[i];
     if (quote) {
       if (ch === quote) quote = null;
@@ -1025,7 +1277,7 @@ function stripHtml(html) {
 }
 
 const KEEP_MAIL_HEADERS = new Set(["from", "to", "cc", "bcc", "subject", "date"]);
-const KEEP_MAIL_KEYS = new Set(["id", "threadId", "labelIds", "payload", "snippet", "_sanitization"]);
+const KEEP_MAIL_KEYS = new Set(["id", "threadId", "labelIds", "payload", "snippet", "withheld", "notice", "_sanitization"]);
 
 /**
  * @param {unknown[]} objects
@@ -1061,12 +1313,12 @@ function estimateBase64Bytes(data) {
 }
 
 /**
- * @param {{ kind: "html", data: string, bytes: number, text?: string }} item
+ * @param {{ kind: "html", data: string, headers?: unknown, bytes: number, text?: string }} item
  * @returns {string}
  */
 function renderHtmlBody(item) {
   if (item.text === undefined) {
-    item.text = stripHtml(decodeBase64Url(item.data));
+    item.text = stripHtml(decodeBase64Part(item.data, item.headers));
   }
   return item.text;
 }
@@ -1159,6 +1411,7 @@ function extractMailParts(rootPart) {
   const out = {
     bodies: [],
     attachments: [],
+    withheld: [],
     skippedMimeTypes: new Set(),
     omittedAltBodies: [],
     hasHtmlDuplicate: false,
@@ -1214,6 +1467,7 @@ function extractMailParts(rootPart) {
         mimeType: rec.mimeType,
         ...(partBody?.size ? { size: partBody.size } : {}),
         ...(partBody?.attachmentId ? { attachmentId: partBody.attachmentId } : {}),
+        ...(partBody?.withheld === true ? { withheld: true, reason: partBody.reason || WITHHELD_REASON_CRED } : {}),
       });
       continue;
     }
@@ -1236,9 +1490,11 @@ function extractMailParts(rootPart) {
     const mime = String(rec.mimeType || "").toLowerCase();
     const data = typeof partBody?.data === "string" ? partBody.data : "";
     const size = typeof partBody?.size === "number" ? partBody.size : 0;
-    if (mime === "text/plain" && data) {
+    if (partBody?.withheld === true) {
+      out.withheld.push(`[part withheld: ${partBody.reason || WITHHELD_REASON_CRED}]`);
+    } else if (mime === "text/plain" && data) {
       out.hasRawBase64 = true;
-      const text = decodeBase64Url(data).trim();
+      const text = decodeBase64Part(data, rec.headers).trim();
       if (text) {
         target.branches.push({
           bodies: [{ kind: "plain", text, bytes: Buffer.byteLength(text, "utf8") }],
@@ -1250,7 +1506,7 @@ function extractMailParts(rootPart) {
     } else if (mime === "text/html" && data) {
       out.hasRawBase64 = true;
       target.branches.push({
-        bodies: [{ kind: "html", data, bytes: size || estimateBase64Bytes(data) }],
+        bodies: [{ kind: "html", data, headers: rec.headers, bytes: size || estimateBase64Bytes(data) }],
         hasPlain: false,
         hasHtml: true,
         isMixed: false,
@@ -1285,6 +1541,9 @@ function compactGmailMessage(msg, parts = extractMailParts(msg.payload)) {
   if (body) out.body = body;
   else if (msg.snippet) out.snippet = redactSensitiveInfo(msg.snippet);
   if (parts.attachments.length) out.attachments = parts.attachments;
+  if (parts.withheld.length) out.withheldParts = parts.withheld;
+  if (msg.withheld) out.withheld = true;
+  if (msg.notice) out.notice = msg.notice;
   if (msg._sanitization !== undefined) out._sanitization = msg._sanitization;
   return out;
 }
@@ -2195,7 +2454,9 @@ export const runCommand = async (cmd, args, options = {}) => {
         resolve({ stdout, stderr, stdoutTruncated, stderrTruncated });
       } else {
         const exitDesc = signal ? `killed by signal ${signal}` : `code ${code}`;
-        const detail = stderr.trim() || stdout.trim() || "No error output provided";
+        const detail = stderrTruncated || stdoutTruncated
+          ? "Command output exceeded the maximum buffer size and was truncated."
+          : (stderr.trim() || stdout.trim() || "No error output provided");
         reject(new Error(`Command failed with ${exitDesc}:\n${detail}`));
       }
     };
