@@ -221,6 +221,18 @@ npm install
 npm test
 ```
 
+### Nix
+
+With Nix flakes enabled:
+
+```bash
+# Build gws-mcp (wraps the gws CLI on PATH as a fallback)
+nix build
+
+# Enter a development shell with Node.js, Python, gws, and nixfmt
+nix develop
+```
+
 ---
 
 ## Releasing
