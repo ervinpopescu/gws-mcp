@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -2578,6 +2579,35 @@ describe("runCommand", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.throws(() => process.kill(pid, 0), (err) => err.code === "ESRCH");
   });
+
+  it("reports failed process signaling and ignores groups that already exited", {
+    skip: process.platform === "win32",
+  }, () => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { runCommand } from ${JSON.stringify(new URL("../index.js", import.meta.url))};
+      for (const code of ["ESRCH", "EPERM"]) {
+        process.kill = () => { throw Object.assign(new Error(code), { code }); };
+        await runCommand(process.execPath, ["-e", ""]);
+      }
+    `], { encoding: "utf8", timeout: 5000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr.trim(), "[gws-mcp] Failed to signal subprocess tree (SIGTERM).");
+  });
+});
+
+it("reports transport close failures on stderr and still shuts down", () => {
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+    import { startServer } from ${JSON.stringify(new URL("../index.js", import.meta.url))};
+    StdioServerTransport.prototype.close = async () => { throw new Error("close failed"); };
+    await startServer();
+    process.emit("SIGTERM");
+  `], { encoding: "utf8", timeout: 5000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim(), "[gws-mcp] Failed to close the server transport during shutdown.");
 });
 
 describe("benchmark summary", () => {
