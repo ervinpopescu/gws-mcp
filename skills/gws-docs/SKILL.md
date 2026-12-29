@@ -9,10 +9,9 @@ description: Bidirectional Google Docs manager. Create, format, render Markdown 
 
 The `gws-docs` skill provides complete bidirectional workflows between **Markdown** and **Google Docs** via `gws` and the Google Docs API:
 
-1. **Markdown $\rightarrow$ Google Docs Renderer:** Converts standard Markdown into Google Docs API `batchUpdate` requests (Titles, Subtitles, Headings 1–3, Bullet Lists, and Styled Tables with `#E8F0FE` header backgrounds).
-2. **Google Docs $\rightarrow$ Markdown Parser:** Reads any Google Doc (including multi-tab documents) and extracts clean, readable Markdown preserving headings, bolding, italics, hyperlinks, bullet nesting, and tables.
-3. **Zero Formatting Defects:** Prevents accidental empty headings, stray blank bullet points, and index shifting errors.
-4. **Resilient Rate-Limit Handling:** Automatically retries with exponential backoff on `429 Quota Exceeded` errors.
+1. **Render Markdown to Google Docs.** Converts the syntax below into Google Docs API `batchUpdate` requests.
+2. **Read Google Docs as Markdown.** Converts headings, bold, italics, links, nested bullets, and tables. If the response includes tabs, it renders each tab in order.
+3. **Rate-limit retries.** Reads and batch updates retry rate-limit errors with linearly increasing delays.
 
 ---
 
@@ -47,6 +46,7 @@ cat << 'EOF' | python3 skills/gws-docs/gdocs_builder.py render <DOCUMENT_ID> -
 - **Point 2:** Details
 
 | Col 1 | Col 2 |
+| --- | --- |
 | A | B |
 EOF
 ```
@@ -69,11 +69,11 @@ python3 skills/gws-docs/gdocs_builder.py clear <DOCUMENT_ID>
 
 | Markdown Element | Google Doc Element | Visual Style / Attributes |
 | :--- | :--- | :--- |
-| First `# Line` | Document `TITLE` | 26pt font, bold |
-| First `## Line` | Document `SUBTITLE` | 15pt font, gray subtitle |
+| `# Title` as the first block | Document `TITLE` | Document title style |
+| `## Subtitle` as the second block in the opening text segment | Document `SUBTITLE` | Document subtitle style |
 | `*Italic text*` line | Metadata Block | 10pt font, italic, #666666 gray |
-| `# Section` | `HEADING_1` | 20pt section header |
-| `## Subsection` | `HEADING_2` | 16pt subsection header |
-| `### Topic` | `HEADING_3` | 14pt topic header |
+| `# Section` | `HEADING_1` | Heading 1 style |
+| `## Subsection` | `HEADING_2` | Heading 2 style |
+| `### Topic` | `HEADING_3` | Heading 3 style |
 | `- **Prefix:** Text` | Bulleted Paragraph | Bullet disc, prefix is **bolded** |
-| `\| Col 1 \| Col 2 \|` | Native `Table` | Header row has `#E8F0FE` background, bold dark blue text, 9.5pt font |
+| `\| Col 1 \| Col 2 \|` | Native `Table` | Header row has a light blue background and bold dark blue text in 9.5pt font |

@@ -122,24 +122,28 @@ def run_gws(cmd, timeout=SUBPROCESS_TIMEOUT_SECONDS, max_output_bytes=SUBPROCESS
         if timer:
             timer.cancel()
 
-def get_doc(doc_id):
-    for attempt in range(5):
-        cmd = ['gws', 'docs', 'documents', 'get', '--params', json.dumps({"documentId": doc_id})]
+def _run_with_rate_limit_retries(cmd, attempts, delay_step, operation, exhausted_message):
+    for attempt in range(1, attempts + 1):
         res = run_gws(cmd)
-        if res.returncode == 0:
-            try:
-                return json.loads(res.stdout)
-            except json.JSONDecodeError as err:
-                print(f"[gdocs] JSON parse error: {err}", file=sys.stderr)
-                sys.exit(1)
-        elif "429" in res.stderr or "Quota exceeded" in res.stderr:
-            wait_time = (attempt + 1) * 10
-            print(f"[gdocs] Rate limit encountered, waiting {wait_time}s...", file=sys.stderr)
+        if res.returncode == 0 or ("429" not in res.stderr and "Quota exceeded" not in res.stderr):
+            return res
+        if attempt < attempts:
+            wait_time = attempt * delay_step
+            print(f"[gdocs] Rate limit encountered{operation}, waiting {wait_time}s...", file=sys.stderr)
             time.sleep(wait_time)
-        else:
-            print(f"[gdocs] Error fetching doc {doc_id}: {res.stderr}", file=sys.stderr)
-            sys.exit(1)
-    raise Exception("Failed to get_doc after retries")
+    raise Exception(exhausted_message)
+
+def get_doc(doc_id):
+    cmd = ['gws', 'docs', 'documents', 'get', '--params', json.dumps({"documentId": doc_id})]
+    res = _run_with_rate_limit_retries(cmd, 5, 10, "", "Failed to get_doc after retries")
+    if res.returncode != 0:
+        print(f"[gdocs] Error fetching doc {doc_id}: {res.stderr}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as err:
+        print(f"[gdocs] JSON parse error: {err}", file=sys.stderr)
+        sys.exit(1)
 
 def execute_batch(doc_id, requests):
     if not requests:
@@ -150,21 +154,14 @@ def execute_batch(doc_id, requests):
         '--params', json.dumps({"documentId": doc_id}),
         '--json', json.dumps(body)
     ]
-    for attempt in range(8):
-        res = run_gws(cmd)
-        if res.returncode == 0:
-            try:
-                return json.loads(res.stdout)
-            except json.JSONDecodeError as err:
-                raise ValueError(f"JSON parse error during batchUpdate: {err}") from err
-        elif "429" in res.stderr or "Quota exceeded" in res.stderr:
-            wait_time = (attempt + 1) * 15
-            print(f"[gdocs] Rate limit encountered during batchUpdate, waiting {wait_time}s...", file=sys.stderr)
-            time.sleep(wait_time)
-        else:
-            print(f"[gdocs] Error during batchUpdate: {res.stderr}\n{res.stdout}", file=sys.stderr)
-            raise Exception(f"batchUpdate failed: {res.stderr}")
-    raise Exception("Failed execute_batch after retries")
+    res = _run_with_rate_limit_retries(cmd, 8, 15, " during batchUpdate", "Failed execute_batch after retries")
+    if res.returncode != 0:
+        print(f"[gdocs] Error during batchUpdate: {res.stderr}\n{res.stdout}", file=sys.stderr)
+        raise Exception(f"batchUpdate failed: {res.stderr}")
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as err:
+        raise ValueError(f"JSON parse error during batchUpdate: {err}") from err
 
 def create_doc(title):
     cmd = [
@@ -180,7 +177,10 @@ def create_doc(title):
     except json.JSONDecodeError as err:
         print(f"[gdocs] JSON parse error creating document: {err}", file=sys.stderr)
         sys.exit(1)
-    doc_id = data.get("documentId")
+    doc_id = data.get("documentId") if isinstance(data, dict) else None
+    if not isinstance(doc_id, str) or not doc_id.strip():
+        print("[gdocs] Create response is missing a valid documentId.", file=sys.stderr)
+        sys.exit(1)
     url = f"https://docs.google.com/document/d/{doc_id}/edit"
     print(f"Created Google Doc: '{title}'")
     print(f"Document ID: {doc_id}")
@@ -295,28 +295,24 @@ def cell_text_range(cell):
 
 def render_markdown(doc_id, md_text, clear=True):
     # Validate before clearing so malformed replacement content cannot erase the document.
-    parse_markdown_to_segments(md_text)
+    elements = parse_markdown_to_segments(md_text)
     if not clear:
-        return _render_markdown(doc_id, md_text, clear=False)
+        return _render_markdown(doc_id, elements)
 
     previous_markdown = read_doc(doc_id)
     clear_doc(doc_id)
     try:
-        return _render_markdown(doc_id, md_text, clear=False)
+        return _render_markdown(doc_id, elements)
     except Exception:
         try:
             clear_doc(doc_id)
-            _render_markdown(doc_id, previous_markdown, clear=False)
+            _render_markdown(doc_id, parse_markdown_to_segments(previous_markdown))
         except Exception as restore_error:
             raise RuntimeError("Document update failed and restoring the previous document also failed") from restore_error
         raise
 
 
-def _render_markdown(doc_id, md_text, clear=True):
-    elements = parse_markdown_to_segments(md_text)
-    if clear:
-        clear_doc(doc_id)
-    
+def _render_markdown(doc_id, elements):
     # Split elements into segments by table
     segments = []
     current_seg = []
@@ -482,7 +478,7 @@ def _render_markdown(doc_id, md_text, clear=True):
             style_reqs = []
             if table and 'tableRows' in table and len(table['tableRows']) > 0:
                 header_row = table['tableRows'][0]
-                for c_idx, cell in enumerate(header_row['tableCells']):
+                for cell in header_row['tableCells']:
                     cell_start, cell_end = cell_text_range(cell)
                     style_reqs.append({
                         "updateTextStyle": {

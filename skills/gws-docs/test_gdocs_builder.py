@@ -1,8 +1,9 @@
 import os
 import pathlib
+import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -10,6 +11,36 @@ import gdocs_builder
 
 
 class GdocsBuilderTests(unittest.TestCase):
+    def test_create_rejects_responses_without_a_document_id(self):
+        for response in ('{}', '{"documentId": null}', '{"documentId": ""}', '[]'):
+            with self.subTest(response=response), \
+                 patch.object(gdocs_builder, "run_gws", return_value=subprocess.CompletedProcess([], 0, response, "")), \
+                 patch("sys.stdout") as stdout, patch("sys.stderr") as stderr:
+                with self.assertRaises(SystemExit) as result:
+                    gdocs_builder.create_doc("Example")
+                self.assertEqual(result.exception.code, 1)
+                stdout.write.assert_not_called()
+                stderr.write.assert_any_call("[gdocs] Create response is missing a valid documentId.")
+
+    def test_rate_limit_retries_do_not_sleep_after_the_last_attempt(self):
+        cases = [
+            (gdocs_builder.get_doc, ("doc",), "429", 5, 10, "Failed to get_doc"),
+            (gdocs_builder.execute_batch, ("doc", [{"insertText": {}}]), "Quota exceeded", 8, 15, "Failed execute_batch"),
+        ]
+        for operation, args, message, attempts, step, error in cases:
+            with self.subTest(operation=operation.__name__), \
+                 patch.object(gdocs_builder, "run_gws", return_value=subprocess.CompletedProcess([], 1, "", message)) as run, \
+                 patch.object(gdocs_builder.time, "sleep") as sleep, patch("sys.stderr"):
+                with self.assertRaisesRegex(Exception, error):
+                    operation(*args)
+                self.assertEqual(run.call_count, attempts)
+                self.assertEqual(sleep.call_args_list, [call(step * i) for i in range(1, attempts)])
+
+    def test_render_parses_markdown_once(self):
+        with patch.object(gdocs_builder, "parse_markdown_to_segments", wraps=gdocs_builder.parse_markdown_to_segments) as parse:
+            gdocs_builder.render_markdown("doc", "", clear=False)
+        parse.assert_called_once_with("")
+
     def test_ragged_table_is_rejected_before_clear(self):
         with patch.object(gdocs_builder, "clear_doc") as clear:
             with self.assertRaisesRegex(ValueError, "same number of columns"):
