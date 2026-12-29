@@ -88,6 +88,17 @@ const { version } = createRequire(import.meta.url)("./package.json");
 
 /**
  * @param {string} name
+ * @param {unknown} value
+ * @param {{ allowZero?: boolean, ErrorType?: ErrorConstructor }} [options]
+ */
+function validateIntegerSetting(name, value, { allowZero = false, ErrorType = TypeError } = {}) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < (allowZero ? 0 : 1)) {
+    throw new ErrorType(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
+  }
+}
+
+/**
+ * @param {string} name
  * @param {number} fallback
  * @param {{ allowZero?: boolean }} [options]
  * @returns {number}
@@ -96,9 +107,7 @@ function readSetting(name, fallback, { allowZero = false } = {}) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
-  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
-    throw new Error(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
-  }
+  validateIntegerSetting(name, value, { allowZero, ErrorType: Error });
   return value;
 }
 
@@ -783,6 +792,21 @@ function redactToolJsonOutput(outText, isGmail) {
 }
 
 /**
+ * @param {unknown} value
+ * @param {string} message
+ * @param {{ includeValue?: boolean }} [options]
+ * @returns {asserts value is string}
+ */
+function assertIdentifier(value, message, { includeValue = true } = {}) {
+  if (typeof value !== "string" || !IDENTIFIER_REGEX.test(value)) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      includeValue ? `${message}: ${JSON.stringify(value)}` : message,
+    );
+  }
+}
+
+/**
  * Builds the command-line arguments array for the `gws` CLI.
  * Validates inputs against flag/argument injection.
  *
@@ -834,49 +858,14 @@ export function buildCommandArgs(toolName, args = {}) {
       download,
     } = /** @type {Partial<GwsCommandArgs>} */ (args); // Validated field-by-field below.
 
-    if (
-      !service ||
-      typeof service !== "string" ||
-      !IDENTIFIER_REGEX.test(service)
-    ) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Invalid or missing 'service' parameter: ${JSON.stringify(service)}`,
-      );
-    }
-    if (
-      !method ||
-      typeof method !== "string" ||
-      !IDENTIFIER_REGEX.test(method)
-    ) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Invalid or missing 'method' parameter: ${JSON.stringify(method)}`,
-      );
-    }
+    assertIdentifier(service, "Invalid or missing 'service' parameter");
+    assertIdentifier(method, "Invalid or missing 'method' parameter");
     const isHelper = method.startsWith("+") && !resource;
     const helperKey = isHelper ? `${service} ${method}` : null;
     if (!isHelper) {
-      if (
-        !resource ||
-        typeof resource !== "string" ||
-        !IDENTIFIER_REGEX.test(resource)
-      ) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Invalid or missing 'resource' parameter: ${JSON.stringify(resource)}`,
-        );
-      }
+      assertIdentifier(resource, "Invalid or missing 'resource' parameter");
       if (subResource !== undefined && subResource !== null) {
-        if (
-          typeof subResource !== "string" ||
-          !IDENTIFIER_REGEX.test(subResource)
-        ) {
-          throw new McpError(
-            ErrorCode.InvalidParams,
-            `Invalid 'subResource' parameter: ${JSON.stringify(subResource)}`,
-          );
-        }
+        assertIdentifier(subResource, "Invalid 'subResource' parameter");
       }
     }
 
@@ -971,15 +960,7 @@ export function buildCommandArgs(toolName, args = {}) {
       cmdArgs.push("--page-delay", String(Math.floor(delay)));
     }
     if (apiVersion) {
-      if (
-        typeof apiVersion !== "string" ||
-        !IDENTIFIER_REGEX.test(apiVersion)
-      ) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          "Invalid 'apiVersion' format.",
-        );
-      }
+      assertIdentifier(apiVersion, "Invalid 'apiVersion' format.", { includeValue: false });
       cmdArgs.push("--api-version", apiVersion);
     }
     if (dryRun === true) {
@@ -2233,17 +2214,6 @@ async function runWithConcurrency(items, limit, worker) {
 const activeProcesses = new Set();
 
 /**
- * @param {string} name
- * @param {unknown} value
- * @param {{ allowZero?: boolean }} [options]
- */
-function validateRunSetting(name, value, { allowZero = false } = {}) {
-  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || (!allowZero && value === 0)) {
-    throw new TypeError(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
-  }
-}
-
-/**
  * @param {SpawnedProcess} proc
  * @param {NodeJS.Signals} signal
  */
@@ -2253,11 +2223,16 @@ function killProcessTree(proc, signal) {
       process.kill(-proc.pid, signal);
     } else if (process.platform === "win32" && proc.pid) {
       // taskkill is built into Windows and can terminate the whole process tree.
-      spawnSync("taskkill", ["/pid", String(proc.pid), "/t", "/f"], { stdio: "ignore" });
+      const { error } = spawnSync("taskkill", ["/pid", String(proc.pid), "/t", "/f"], { stdio: "ignore" });
+      if (error) throw error;
     } else {
       proc.kill(signal);
     }
-  } catch {}
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err)?.code !== "ESRCH") {
+      console.error(`[gws-mcp] Failed to signal subprocess tree (${signal}).`);
+    }
+  }
 }
 
 /**
@@ -2360,8 +2335,8 @@ function serializedArgSize(args) {
 export const runCommand = async (cmd, args, options = {}) => {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBufferSize = options.maxBufferSize ?? MAX_BUFFER_SIZE;
-  validateRunSetting("timeoutMs", timeoutMs, { allowZero: true });
-  validateRunSetting("maxBufferSize", maxBufferSize);
+  validateIntegerSetting("timeoutMs", timeoutMs, { allowZero: true });
+  validateIntegerSetting("maxBufferSize", maxBufferSize);
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
     throw new TypeError("Command arguments must be an array of strings.");
   }
@@ -2863,7 +2838,9 @@ export async function startServer() {
     shuttingDown = true;
     try {
       await server.close();
-    } catch {}
+    } catch {
+      console.error("[gws-mcp] Failed to close the server transport during shutdown.");
+    }
     await terminateActiveProcesses();
     process.exit(0);
   };
