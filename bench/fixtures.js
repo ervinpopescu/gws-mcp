@@ -14,7 +14,6 @@ const sortKeys = (value) => {
   return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]));
 };
 export const pretty = (value) => `${JSON.stringify(sortKeys(value), null, 2)}\n`;
-export const line = (value) => `${JSON.stringify(sortKeys(value))}\n`;
 export const schema = (endpoint) =>
   pretty(JSON.parse(readFileSync(new URL(`./schemas/${endpoint}.json`, import.meta.url), "utf8")));
 
