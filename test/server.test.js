@@ -408,30 +408,28 @@ describe("redactSensitiveInfo", () => {
   });
 });
 
+async function withClient(options, fn, version = "1.0.0") {
+  const server = createServer(options);
+  const client = new Client({ name: "test-client", version }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return await fn(client);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+}
+
 describe("MCP Server Integration (InMemoryTransport)", () => {
   it("should list all available tools and their schemas", async () => {
-    const server = createServer();
-    const client = new Client(
-      { name: "test-client", version: "1.0.0" },
-      { capabilities: {} },
-    );
+    await withClient(undefined, async (client) => {
+      const { tools } = await client.listTools();
+      const toolNames = tools.map((t) => t.name);
 
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
-    ]);
-
-    const { tools } = await client.listTools();
-    const toolNames = tools.map((t) => t.name);
-
-    assert.ok(toolNames.includes("gws_command"));
-    assert.ok(toolNames.includes("gws_schema"));
-    assert.ok(toolNames.includes("gws_auth_status"));
-
-    await client.close();
-    await server.close();
+      assert.ok(toolNames.includes("gws_command"));
+      assert.ok(toolNames.includes("gws_schema"));
+      assert.ok(toolNames.includes("gws_auth_status"));
+    });
   });
 
   it("should successfully execute tool calls with mock runner and redact tokens", async () => {
@@ -451,65 +449,38 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       return { stdout: mockOutput, stderr: "" };
     };
 
-    const server = createServer({ runner: mockRunner });
-    const client = new Client(
-      { name: "test-client", version: "1.0.0" },
-      { capabilities: {} },
-    );
+    await withClient({ runner: mockRunner }, async (client) => {
+      const result = await client.callTool({
+        name: "gws_auth_status",
+        arguments: {},
+      });
 
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
-    ]);
-
-    const result = await client.callTool({
-      name: "gws_auth_status",
-      arguments: {},
+      assert.equal(recordedCalls.length, 1);
+      assert.equal(recordedCalls[0].cmd, "gws");
+      assert.deepEqual(recordedCalls[0].args, ["auth", "status"]);
+      assert.ok(result.content[0].text.includes("[REDACTED_OAUTH_TOKEN]"));
+      assert.ok(result.content[0].text.includes("[REDACTED_API_KEY]"));
+      assert.ok(!result.content[0].text.includes(mockToken));
+      assert.equal(result.isError, undefined);
     });
-
-    assert.equal(recordedCalls.length, 1);
-    assert.equal(recordedCalls[0].cmd, "gws");
-    assert.deepEqual(recordedCalls[0].args, ["auth", "status"]);
-    assert.ok(result.content[0].text.includes("[REDACTED_OAUTH_TOKEN]"));
-    assert.ok(result.content[0].text.includes("[REDACTED_API_KEY]"));
-    assert.ok(!result.content[0].text.includes(mockToken));
-    assert.equal(result.isError, undefined);
-
-    await client.close();
-    await server.close();
   });
 
   it("should succeed when a command exits 0 with empty output (e.g. drive files delete)", async () => {
     const mockRunner = async () => ({ stdout: "", stderr: "" });
-    const server = createServer({ runner: mockRunner });
-    const client = new Client(
-      { name: "test-client", version: "1.0.0" },
-      { capabilities: {} },
-    );
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
-    ]);
-
-    const result = await client.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "drive",
-        resource: "files",
-        method: "delete",
-        params: { fileId: "old-file-id" },
-      },
+    await withClient({ runner: mockRunner }, async (client) => {
+      const result = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "drive",
+          resource: "files",
+          method: "delete",
+          params: { fileId: "old-file-id" },
+        },
+      });
+      assert.equal(result.isError, undefined);
+      const parsed = JSON.parse(result.content[0].text);
+      assert.equal(parsed.ok, true);
     });
-    assert.equal(result.isError, undefined);
-    const parsed = JSON.parse(result.content[0].text);
-    assert.equal(parsed.ok, true);
-
-    await client.close();
-    await server.close();
   });
 
   it("should handle runner failure gracefully with isError: true", async () => {
@@ -519,33 +490,19 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       );
     };
 
-    const server = createServer({ runner: mockRunner });
-    const client = new Client(
-      { name: "test-client", version: "1.0.0" },
-      { capabilities: {} },
-    );
+    await withClient({ runner: mockRunner }, async (client) => {
+      const result = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "drive",
+          resource: "files",
+          method: "list",
+        },
+      });
 
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
-    ]);
-
-    const result = await client.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "drive",
-        resource: "files",
-        method: "list",
-      },
+      assert.equal(result.isError, true);
+      assert.ok(result.content[0].text.includes("CLI authentication required"));
     });
-
-    assert.equal(result.isError, true);
-    assert.ok(result.content[0].text.includes("CLI authentication required"));
-
-    await client.close();
-    await server.close();
   });
 
   it("should compact large results, expose raw via gws_result, and honor raw:true", async () => {
@@ -585,110 +542,92 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       },
     });
 
-    const server = createServer({ runner: async () => ({ stdout: rawDoc, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
+    await withClient({ runner: async () => ({ stdout: rawDoc, stderr: "" }) }, async (client) => {
+      const compacted = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" } },
+      });
+      const text = compacted.content[0].text;
+      assert.ok(text.includes("[compacted; omitted:"));
+      assert.ok(text.includes("# Heading"));
+      assert.ok(text.includes("[See details](https://example.com/details)"));
+      assert.ok(!text.includes("pageSize"));
 
-    const compacted = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" } },
+      const match = text.match(/gws_result id="([^"]+)"/);
+      assert.ok(match, "expected gws_result id in notice");
+      const full = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 2000 } });
+      assert.ok(full.content[0].text.includes("documentStyle"));
+
+      const ptr = await client.callTool({ name: "gws_result", arguments: { id: match[1], pointer: "title" } });
+      assert.ok(ptr.content[0].text.endsWith("Plan"));
+
+      const missing = await client.callTool({ name: "gws_result", arguments: { id: "r_999" } });
+      assert.equal(missing.isError, true);
+      assert.ok(missing.content[0].text.includes("raw:true"));
+
+      const rawRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" }, raw: true },
+      });
+      assert.ok(rawRes.content[0].text.includes("documentStyle"));
     });
-    const text = compacted.content[0].text;
-    assert.ok(text.includes("[compacted; omitted:"));
-    assert.ok(text.includes("# Heading"));
-    assert.ok(text.includes("[See details](https://example.com/details)"));
-    assert.ok(!text.includes("pageSize"));
-
-    const match = text.match(/gws_result id="([^"]+)"/);
-    assert.ok(match, "expected gws_result id in notice");
-    const full = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 2000 } });
-    assert.ok(full.content[0].text.includes("documentStyle"));
-
-    const ptr = await client.callTool({ name: "gws_result", arguments: { id: match[1], pointer: "title" } });
-    assert.ok(ptr.content[0].text.endsWith("Plan"));
-
-    const missing = await client.callTool({ name: "gws_result", arguments: { id: "r_999" } });
-    assert.equal(missing.isError, true);
-    assert.ok(missing.content[0].text.includes("raw:true"));
-
-    const rawRes = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc1" }, raw: true },
-    });
-    assert.ok(rawRes.content[0].text.includes("documentStyle"));
-
-    await client.close();
-    await server.close();
   });
 
   it("should add actionable hints to common errors", async () => {
-    const server = createServer({
+    await withClient({
       runner: async () => {
         throw new Error("'valueInputOption' is required but not specified");
       },
+    }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "sheets",
+          resource: "spreadsheets",
+          subResource: "values",
+          method: "update",
+          params: { spreadsheetId: "s", range: "A1" },
+        },
+      });
+      assert.equal(res.isError, true);
+      assert.ok(res.content[0].text.includes("USER_ENTERED"));
+      assert.ok(res.content[0].text.includes("RAW"));
     });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "sheets",
-        resource: "spreadsheets",
-        subResource: "values",
-        method: "update",
-        params: { spreadsheetId: "s", range: "A1" },
-      },
-    });
-    assert.equal(res.isError, true);
-    assert.ok(res.content[0].text.includes("USER_ENTERED"));
-    assert.ok(res.content[0].text.includes("RAW"));
-
-    await client.close();
-    await server.close();
   });
 
   it("should batch array params in a single gws_command call", async () => {
     const seen = [];
-    const server = createServer({
+    await withClient({
       runner: async (_cmd, args) => {
         seen.push(args);
         const p = JSON.parse(args[args.indexOf("--params") + 1]);
         return { stdout: JSON.stringify({ id: p.id, labelIds: ["DONE"] }), stderr: "" };
       },
-    });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "gmail",
-        resource: "users",
-        subResource: "messages",
-        method: "modify",
-        params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
-        body: { removeLabelIds: ["INBOX"] },
-      },
-    });
-    assert.equal(res.isError, false);
-    assert.equal(seen.length, 3);
-    assert.ok(res.content[0].text.includes("[batch 3 calls"));
-    assert.ok(res.content[0].text.includes("m1"));
-    assert.ok(res.content[0].text.includes("m3"));
-
-    await assert.rejects(() =>
-      client.callTool({
+    }, async (client) => {
+      const res = await client.callTool({
         name: "gws_command",
-        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "modify", params: [] },
-      }),
-    );
+        arguments: {
+          service: "gmail",
+          resource: "users",
+          subResource: "messages",
+          method: "modify",
+          params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
+          body: { removeLabelIds: ["INBOX"] },
+        },
+      });
+      assert.equal(res.isError, false);
+      assert.equal(seen.length, 3);
+      assert.ok(res.content[0].text.includes("[batch 3 calls"));
+      assert.ok(res.content[0].text.includes("m1"));
+      assert.ok(res.content[0].text.includes("m3"));
 
-    await client.close();
-    await server.close();
+      await assert.rejects(() =>
+        client.callTool({
+          name: "gws_command",
+          arguments: { service: "gmail", resource: "users", subResource: "messages", method: "modify", params: [] },
+        }),
+      );
+    });
   });
 
   it("should reject dryRun for helpers that ignore --dry-run", () => {
@@ -760,153 +699,120 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         conferenceData: { conferenceId: "abc-def-ghi", notes: "metadata" },
       })),
     });
-    const server = createServer({
+    await withClient({
       runner: async () => ({
         stdout: cal,
         stderr: "Model Armor: prompt injection detected (filterMatchState: MATCH_FOUND)\n",
       }),
+    }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "calendar", resource: "events", method: "list", params: { calendarId: "primary" } },
+      });
+      const text = res.content[0].text;
+      assert.ok(text.includes("MATCH_FOUND"));
+      assert.ok(text.includes("[stderr]"));
+      assert.ok(text.includes("_sanitization"));
+      assert.ok(text.includes("[compacted; omitted:"));
     });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "calendar", resource: "events", method: "list", params: { calendarId: "primary" } },
-    });
-    const text = res.content[0].text;
-    assert.ok(text.includes("MATCH_FOUND"));
-    assert.ok(text.includes("[stderr]"));
-    assert.ok(text.includes("_sanitization"));
-    assert.ok(text.includes("[compacted; omitted:"));
-
-    await client.close();
-    await server.close();
   });
 
   it("should validate entire batch before spawning and report partial failures clearly", async () => {
     let calls = 0;
-    const server = createServer({
+    await withClient({
       runner: async () => {
         calls += 1;
         return { stdout: "{}", stderr: "" };
       },
-    });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
+    }, async (client) => {
+      await assert.rejects(
+        () =>
+          client.callTool({
+            name: "gws_command",
+            arguments: {
+              service: "drive",
+              resource: "files",
+              method: "delete",
+              params: [{ fileId: "a" }, { fileId: "b" }, { fileId: "c" }, "{bad-json", { fileId: "d" }],
+            },
+          }),
+        (err) => err.message.includes("Batch item 3"),
+      );
+      assert.equal(calls, 0);
 
-    await assert.rejects(
-      () =>
-        client.callTool({
+      let runCount = 0;
+      await withClient({
+        runner: async (_cmd, args) => {
+          runCount += 1;
+          const p = JSON.parse(args[args.indexOf("--params") + 1]);
+          if (p.id === "m2") throw new Error("API 404 notFound");
+          return { stdout: JSON.stringify({ id: p.id }), stderr: "" };
+        },
+      }, async (partialClient) => {
+        const partial = await partialClient.callTool({
           name: "gws_command",
           arguments: {
-            service: "drive",
-            resource: "files",
-            method: "delete",
-            params: [{ fileId: "a" }, { fileId: "b" }, { fileId: "c" }, "{bad-json", { fileId: "d" }],
+            service: "gmail",
+            resource: "users",
+            subResource: "messages",
+            method: "modify",
+            params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
+            body: { removeLabelIds: ["INBOX"] },
           },
-        }),
-      (err) => err.message.includes("Batch item 3"),
-    );
-    assert.equal(calls, 0);
-
-    let runCount = 0;
-    const partialServer = createServer({
-      runner: async (_cmd, args) => {
-        runCount += 1;
-        const p = JSON.parse(args[args.indexOf("--params") + 1]);
-        if (p.id === "m2") throw new Error("API 404 notFound");
-        return { stdout: JSON.stringify({ id: p.id }), stderr: "" };
-      },
+        });
+        assert.equal(runCount, 3);
+        assert.equal(partial.isError, true);
+        assert.ok(partial.content[0].text.includes("2 ok, 1 failed"));
+        assert.ok(partial.content[0].text.includes("[item 1] ERROR:"));
+      });
     });
-    const partialClient = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [pct, pst] = InMemoryTransport.createLinkedPair();
-    await Promise.all([partialServer.connect(pst), partialClient.connect(pct)]);
-
-    const partial = await partialClient.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "gmail",
-        resource: "users",
-        subResource: "messages",
-        method: "modify",
-        params: [{ id: "m1" }, { id: "m2" }, { id: "m3" }],
-        body: { removeLabelIds: ["INBOX"] },
-      },
-    });
-    assert.equal(runCount, 3);
-    assert.equal(partial.isError, true);
-    assert.ok(partial.content[0].text.includes("2 ok, 1 failed"));
-    assert.ok(partial.content[0].text.includes("[item 1] ERROR:"));
-
-    await partialClient.close();
-    await partialServer.close();
-    await client.close();
-    await server.close();
   });
 
   it("should cap aggregate batch output before buffering past cache limit", async () => {
     const big = JSON.stringify({ payload: "x".repeat(4 * 1024 * 1024) });
-    const server = createServer({
+    await withClient({
       runner: async () => ({ stdout: big, stderr: "" }),
+    }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: {
+          service: "drive",
+          resource: "files",
+          method: "get",
+          params: [{ fileId: "f1" }, { fileId: "f2" }, { fileId: "f3" }],
+        },
+      });
+      const text = res.content[0].text;
+      assert.ok(text.includes("output capped at"));
+      assert.ok(text.includes("omitted: aggregate batch output exceeded"));
+      assert.ok(!text.includes("gws_result id="));
     });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: {
-        service: "drive",
-        resource: "files",
-        method: "get",
-        params: [{ fileId: "f1" }, { fileId: "f2" }, { fileId: "f3" }],
-      },
-    });
-    const text = res.content[0].text;
-    assert.ok(text.includes("output capped at"));
-    assert.ok(text.includes("omitted: aggregate batch output exceeded"));
-    assert.ok(!text.includes("gws_result id="));
-
-    await client.close();
-    await server.close();
   });
 
   it("should treat exit 0 with empty stdout and stderr warning as success", async () => {
-    const server = createServer({
+    await withClient({
       runner: async () => ({ stdout: "", stderr: "Warning: no matching messages found\n" }),
-    });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
+    }, async (client) => {
+      const okRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", method: "+triage", params: { query: "from:nobody" } },
+      });
+      assert.equal(okRes.isError, undefined);
+      assert.ok(okRes.content[0].text.includes("[stderr]"));
+      assert.ok(okRes.content[0].text.includes("no matching messages"));
+      assert.ok(okRes.content[0].text.includes('{"ok":true}'));
 
-    const okRes = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "gmail", method: "+triage", params: { query: "from:nobody" } },
+      await withClient({
+        runner: async () => ({ stdout: '{"partial":', stderr: "" }),
+      }, async (badClient) => {
+        const badRes = await badClient.callTool({
+          name: "gws_command",
+          arguments: { service: "gmail", method: "+triage", params: { query: "x" } },
+        });
+        assert.equal(badRes.isError, true);
+        assert.ok(badRes.content[0].text.includes("malformed JSON"));
+      });
     });
-    assert.equal(okRes.isError, undefined);
-    assert.ok(okRes.content[0].text.includes("[stderr]"));
-    assert.ok(okRes.content[0].text.includes("no matching messages"));
-    assert.ok(okRes.content[0].text.includes('{"ok":true}'));
-
-    const badServer = createServer({
-      runner: async () => ({ stdout: '{"partial":', stderr: "" }),
-    });
-    const badClient = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [bct, bst] = InMemoryTransport.createLinkedPair();
-    await Promise.all([badServer.connect(bst), badClient.connect(bct)]);
-    const badRes = await badClient.callTool({
-      name: "gws_command",
-      arguments: { service: "gmail", method: "+triage", params: { query: "x" } },
-    });
-    assert.equal(badRes.isError, true);
-    assert.ok(badRes.content[0].text.includes("malformed JSON"));
-
-    await badClient.close();
-    await badServer.close();
-    await client.close();
-    await server.close();
   });
 
   it("should redact base64url mail bodies in both compact output and gws_result", async () => {
@@ -929,29 +835,23 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         ],
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
+    await withClient({ runner: async () => ({ stdout: mail, stderr: "" }) }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" } },
+      });
+      const text = res.content[0].text;
+      assert.ok(!text.includes(secret));
+      assert.ok(text.includes("[part withheld: credential detected]"));
+      assert.ok(text.includes('"attachmentId":"att-99"'));
 
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m1" } },
+      const match = text.match(/gws_result id="([^"]+)"/);
+      assert.ok(match);
+      const raw = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 4000 } });
+      assert.ok(!raw.content[0].text.includes(encoded));
+      assert.ok(!raw.content[0].text.includes(secret));
+      assert.ok(raw.content[0].text.includes('"withheld":true'));
     });
-    const text = res.content[0].text;
-    assert.ok(!text.includes(secret));
-    assert.ok(text.includes("[part withheld: credential detected]"));
-    assert.ok(text.includes('"attachmentId":"att-99"'));
-
-    const match = text.match(/gws_result id="([^"]+)"/);
-    assert.ok(match);
-    const raw = await client.callTool({ name: "gws_result", arguments: { id: match[1], limit: 4000 } });
-    assert.ok(!raw.content[0].text.includes(encoded));
-    assert.ok(!raw.content[0].text.includes(secret));
-    assert.ok(raw.content[0].text.includes('"withheld":true'));
-
-    await client.close();
-    await server.close();
   });
 
   it("should preserve HTML href links and handle > inside quoted attributes", async () => {
@@ -968,40 +868,30 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         body: { data: encoded },
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m2" } },
+    await withClient({ runner: async () => ({ stdout: mail, stderr: "" }) }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m2" } },
+      });
+      const text = res.content[0].text;
+      assert.ok(text.includes("the guide (https://example.com/guide?a=1&amp;b=2)"));
+      assert.ok(text.includes("now."));
+      assert.ok(!text.includes("alert(1)"));
+      assert.ok(!text.includes("body{}"));
     });
-    const text = res.content[0].text;
-    assert.ok(text.includes("the guide (https://example.com/guide?a=1&amp;b=2)"));
-    assert.ok(text.includes("now."));
-    assert.ok(!text.includes("alert(1)"));
-    assert.ok(!text.includes("body{}"));
-
-    await client.close();
-    await server.close();
   });
 
   it("should keep fallback omissions explicit, preserve Sheets newlines/majorDimension, and handle deep JSON", async () => {
     // 1) Small response with etag/empty array stays intact rather than dropping silently
     const small = JSON.stringify({ etag: '"abc"', items: [], name: "x" });
-    const s1 = createServer({ runner: async () => ({ stdout: small, stderr: "" }) });
-    const c1 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct1, st1] = InMemoryTransport.createLinkedPair();
-    await Promise.all([s1.connect(st1), c1.connect(ct1)]);
-    const smallRes = await c1.callTool({
-      name: "gws_command",
-      arguments: { service: "drive", resource: "about", method: "get" },
+    await withClient({ runner: async () => ({ stdout: small, stderr: "" }) }, async (client) => {
+      const smallRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "drive", resource: "about", method: "get" },
+      });
+      assert.ok(smallRes.content[0].text.includes('"etag"'));
+      assert.ok(smallRes.content[0].text.includes('"items":[]'));
     });
-    assert.ok(smallRes.content[0].text.includes('"etag"'));
-    assert.ok(smallRes.content[0].text.includes('"items":[]'));
-    await c1.close();
-    await s1.close();
 
     // 2) Larger fallback response with noise emits explicit omission notice + gws_result id
     const noisy = JSON.stringify({
@@ -1009,18 +899,14 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       empty: [],
       rows: Array.from({ length: 20 }, (_, i) => ({ id: i, kind: "item", etag: `"e${i}"`, nothing: null, list: [] })),
     });
-    const s2 = createServer({ runner: async () => ({ stdout: noisy, stderr: "" }) });
-    const c2 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct2, st2] = InMemoryTransport.createLinkedPair();
-    await Promise.all([s2.connect(st2), c2.connect(ct2)]);
-    const noisyRes = await c2.callTool({
-      name: "gws_command",
-      arguments: { service: "custom", resource: "items", method: "list" },
+    await withClient({ runner: async () => ({ stdout: noisy, stderr: "" }) }, async (client) => {
+      const noisyRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "custom", resource: "items", method: "list" },
+      });
+      assert.ok(noisyRes.content[0].text.includes("[compacted; omitted:"));
+      assert.ok(noisyRes.content[0].text.includes('gws_result id="'));
     });
-    assert.ok(noisyRes.content[0].text.includes("[compacted; omitted:"));
-    assert.ok(noisyRes.content[0].text.includes('gws_result id="'));
-    await c2.close();
-    await s2.close();
 
     // 3) Sheets preserves embedded newlines and majorDimension: COLUMNS
     const sheet = JSON.stringify(
@@ -1032,34 +918,26 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       null,
       2,
     );
-    const s3 = createServer({ runner: async () => ({ stdout: sheet, stderr: "" }) });
-    const c3 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct3, st3] = InMemoryTransport.createLinkedPair();
-    await Promise.all([s3.connect(st3), c3.connect(ct3)]);
-    const sheetRes = await c3.callTool({
-      name: "gws_command",
-      arguments: { service: "sheets", resource: "spreadsheets", subResource: "values", method: "get", params: { spreadsheetId: "s", range: "A1:B2" } },
+    await withClient({ runner: async () => ({ stdout: sheet, stderr: "" }) }, async (client) => {
+      const sheetRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "sheets", resource: "spreadsheets", subResource: "values", method: "get", params: { spreadsheetId: "s", range: "A1:B2" } },
+      });
+      assert.ok(sheetRes.content[0].text.includes("First\\nSecond 0"));
+      assert.ok(sheetRes.content[0].text.includes('"majorDimension":"COLUMNS"'));
     });
-    assert.ok(sheetRes.content[0].text.includes("First\\nSecond 0"));
-    assert.ok(sheetRes.content[0].text.includes('"majorDimension":"COLUMNS"'));
-    await c3.close();
-    await s3.close();
 
     // 4) Deeply nested JSON does not stack-overflow
     let deep = '{"leaf":1}';
     for (let i = 0; i < 1500; i += 1) deep = `{"a":${deep}}`;
-    const s4 = createServer({ runner: async () => ({ stdout: deep, stderr: "" }) });
-    const c4 = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct4, st4] = InMemoryTransport.createLinkedPair();
-    await Promise.all([s4.connect(st4), c4.connect(ct4)]);
-    const deepRes = await c4.callTool({
-      name: "gws_command",
-      arguments: { service: "custom", resource: "deep", method: "get" },
+    await withClient({ runner: async () => ({ stdout: deep, stderr: "" }) }, async (client) => {
+      const deepRes = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "custom", resource: "deep", method: "get" },
+      });
+      assert.equal(deepRes.isError, undefined);
+      assert.ok(deepRes.content[0].text.includes('"leaf":1'));
     });
-    assert.equal(deepRes.isError, undefined);
-    assert.ok(deepRes.content[0].text.includes('"leaf":1'));
-    await c4.close();
-    await s4.close();
   });
 
   it("should validate gws_result pointers (own props + RFC 6901) and offset/limit", async () => {
@@ -1071,33 +949,27 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       empty: [],
       extra: Array.from({ length: 10 }, (_, i) => ({ id: i, kind: "x", nothing: null })),
     });
-    const server = createServer({ runner: async () => ({ stdout: payload, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
+    await withClient({ runner: async () => ({ stdout: payload, stderr: "" }) }, async (client) => {
+      const res = await client.callTool({
+        name: "gws_command",
+        arguments: { service: "custom", resource: "obj", method: "get" },
+      });
+      const match = res.content[0].text.match(/gws_result id="([^"]+)"/);
+      assert.ok(match);
+      const id = match[1];
 
-    const res = await client.callTool({
-      name: "gws_command",
-      arguments: { service: "custom", resource: "obj", method: "get" },
+      const unescaped = await client.callTool({ name: "gws_result", arguments: { id, pointer: "/a~1b/c~0d" } });
+      assert.equal(unescaped.isError, undefined);
+      assert.ok(unescaped.content[0].text.endsWith("found-value"));
+
+      const proto = await client.callTool({ name: "gws_result", arguments: { id, pointer: "constructor/name" } });
+      assert.equal(proto.isError, true);
+
+      await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, pointer: "a~2b" } }));
+      await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, offset: -1 } }));
+      await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 0 } }));
+      await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 20 * 1024 * 1024 } }));
     });
-    const match = res.content[0].text.match(/gws_result id="([^"]+)"/);
-    assert.ok(match);
-    const id = match[1];
-
-    const unescaped = await client.callTool({ name: "gws_result", arguments: { id, pointer: "/a~1b/c~0d" } });
-    assert.equal(unescaped.isError, undefined);
-    assert.ok(unescaped.content[0].text.endsWith("found-value"));
-
-    const proto = await client.callTool({ name: "gws_result", arguments: { id, pointer: "constructor/name" } });
-    assert.equal(proto.isError, true);
-
-    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, pointer: "a~2b" } }));
-    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, offset: -1 } }));
-    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 0 } }));
-    await assert.rejects(() => client.callTool({ name: "gws_result", arguments: { id, limit: 20 * 1024 * 1024 } }));
-
-    await client.close();
-    await server.close();
   });
 
   it("should redact synthetic credentials across all output modes (table test)", async () => {
@@ -1184,11 +1056,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
 
     const failures = [];
     for (const c of cases) {
-      const server = createServer({ runner: c.runner });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: c.runner }, async (client) => {
         const res = await client.callTool({ name: c.tool, arguments: c.args });
         const text = res.content[0].text;
         assert.equal(Boolean(res.isError), Boolean(c.expectError), c.label);
@@ -1206,10 +1074,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
             if (rawText.includes(forbidden)) failures.push(`${c.label} gws_result leaked ${forbidden}`);
           }
         }
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
     assert.deepEqual(failures, []);
   });
@@ -1241,11 +1106,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         ],
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: doc, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: doc, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-table" } },
@@ -1257,24 +1118,17 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         assert.ok(positions[i] >= 0, `missing ${expected[i]} in: ${text}`);
         if (i > 0) assert.ok(positions[i - 1] < positions[i], `wrong cell order (${expected[i - 1]} before ${expected[i]}): ${text}`);
       }
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should validate request size for all batch items before spawning", async () => {
     let calls = 0;
-    const server = createServer({
+    await withClient({
       runner: async () => {
         calls += 1;
         return { stdout: '{"ok":true}', stderr: "" };
       },
-    });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    }, async (client) => {
       const oversized = "x".repeat(1024 * 1024 + 100);
       await assert.rejects(
         () =>
@@ -1290,10 +1144,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         (err) => err.message.includes("Batch item 2") && err.message.includes("maximum serialized size"),
       );
       assert.equal(calls, 0);
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should enforce strict aggregate batch byte cap including headers and separators", async () => {
@@ -1335,11 +1186,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
   it("should handle 15,000-level deep JSON with a clear depth marker and no overflow", async () => {
     let deep = '{"leaf":1}';
     for (let i = 0; i < 15000; i += 1) deep = `{"a":${deep}}`;
-    const server = createServer({ runner: async () => ({ stdout: deep, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: deep, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "custom", resource: "deep", method: "get" },
@@ -1347,10 +1194,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.equal(res.isError, undefined, res.content[0].text);
       assert.ok(res.content[0].text.includes("depth"), `expected depth marker, got: ${res.content[0].text.slice(0, 120)}`);
       assert.ok(res.content[0].text.includes('"leaf":1'));
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should preserve unquoted HTML mail links ending with slash", async () => {
@@ -1367,11 +1211,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         body: { data: encoded },
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: mail, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: mail, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-slash" } },
@@ -1380,10 +1220,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.ok(text.includes("Example (https://example.com/)"), `missing link in: ${text}`);
       assert.ok(text.includes("Two (https://example.org/)"), `missing second link in: ${text}`);
       assert.ok(!text.includes("hidden"), `script text leaked in: ${text}`);
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should fully redact multi-dot ya29 tokens, PKCS#8 keys, and mixed sensitive values", async () => {
@@ -1407,11 +1244,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       pad: "z".repeat(300),
     });
 
-    const server = createServer({ runner: async () => ({ stdout: mixedJson, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: mixedJson, stderr: "" }) }, async (client) => {
       for (const raw of [false, true]) {
         const res = await client.callTool({
           name: "gws_command",
@@ -1435,10 +1268,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
           }
         }
       }
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should redact secrets joined across Docs text runs and paragraphs in compact view", async () => {
@@ -1465,11 +1295,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         ],
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: doc, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: doc, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-split-sec" } },
@@ -1479,10 +1305,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.ok(!text.includes(keyLine), `Docs compact leaked split key: ${text}`);
       assert.ok(text.includes("[REDACTED_TOKEN]"));
       assert.ok(text.includes("[REDACTED_PRIVATE_KEY]"));
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should list omitted item indexes in capped batch output", async () => {
@@ -1617,11 +1440,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
 
     const failures = [];
     for (const c of cases) {
-      const server = createServer({ runner: async () => ({ stdout: c.out, stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: async () => ({ stdout: c.out, stderr: "" }) }, async (client) => {
         const res = await client.callTool({ name: "gws_command", arguments: c.args });
         const text = res.content[0].text;
         for (const m of c.must) {
@@ -1630,10 +1449,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         for (const f of c.mustNot || []) {
           if (text.includes(f)) failures.push(`${c.args.service} ${c.args.method} unexpectedly included ${f}: ${text}`);
         }
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
     assert.deepEqual(failures, []);
   });
@@ -1647,11 +1463,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       id: "m-b64url",
       payload: { mimeType: "text/plain", body: { data: paddedUrlData } },
     });
-    const server = createServer({ runner: async () => ({ stdout: msg, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: msg, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-b64url" }, raw: true },
@@ -1660,10 +1472,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.equal(body.data, undefined);
       assert.equal(body.withheld, true);
       assert.equal(body.reason, "unreadable or unsupported charset");
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should compact gws_schema while preserving supported values", async () => {
@@ -1685,19 +1494,13 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         },
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: rawSchema, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
-    const res = await client.callTool({ name: "gws_schema", arguments: { endpoint: "drive.permissions.create" } });
-    const text = res.content[0].text;
-    assert.ok(text.includes("commenter"));
-    assert.ok(text.includes("writer"));
-    assert.ok(text.includes("fileId"));
-
-    await client.close();
-    await server.close();
+    await withClient({ runner: async () => ({ stdout: rawSchema, stderr: "" }) }, async (client) => {
+      const res = await client.callTool({ name: "gws_schema", arguments: { endpoint: "drive.permissions.create" } });
+      const text = res.content[0].text;
+      assert.ok(text.includes("commenter"));
+      assert.ok(text.includes("writer"));
+      assert.ok(text.includes("fileId"));
+    });
   });
 
   it("should not redact across table cell boundaries when a cell ends with Bearer", async () => {
@@ -1753,21 +1556,14 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       },
     ];
     for (const c of cases) {
-      const server = createServer({ runner: async () => ({ stdout: c.out, stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: async () => ({ stdout: c.out, stderr: "" }) }, async (client) => {
         const res = await client.callTool({ name: "gws_command", arguments: c.args });
         const text = res.content[0].text;
         assert.ok(!text.includes("[REDACTED_TOKEN]"), `${c.args.service} falsely redacted cell boundary: ${text}`);
         for (const m of c.must) {
           assert.ok(text.includes(m), `${c.args.service} missing ${m}: ${text}`);
         }
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
   });
 
@@ -1798,11 +1594,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         ],
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: doc, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: doc, stderr: "" }) }, async (client) => {
       const res = await client.callTool({
         name: "gws_command",
         arguments: { service: "docs", resource: "documents", method: "get", params: { documentId: "doc-split-suffix" } },
@@ -1812,10 +1604,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.ok(!text.includes("SECRET4"), `Docs compact leaked SECRET4: ${text}`);
       assert.ok(text.includes("Bearer [REDACTED_TOKEN]"), `missing redacted bearer marker: ${text}`);
       assert.ok(text.includes("[REDACTED_OAUTH_TOKEN]"), `missing redacted oauth marker: ${text}`);
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should redact unterminated BEGIN lines linearly and still redact following complete keys", () => {
@@ -2059,11 +1848,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       },
     ];
     for (const c of cases) {
-      const server = createServer({ runner: async () => ({ stdout: JSON.stringify(c.msg), stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: async () => ({ stdout: JSON.stringify(c.msg), stderr: "" }) }, async (client) => {
         const res = await client.callTool({
           name: "gws_command",
           arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: c.msg.id } },
@@ -2071,10 +1856,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         const text = res.content[0].text;
         for (const m of c.must) assert.ok(text.includes(m), `${c.name}: missing ${m} in ${text}`);
         for (const m of c.mustNot || []) assert.ok(!text.includes(m), `${c.name}: unexpectedly had ${m} in ${text}`);
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
   });
 
@@ -2147,18 +1929,11 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       },
     ];
     for (const c of cases) {
-      const server = createServer({ runner: async () => ({ stdout: c.out, stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: async () => ({ stdout: c.out, stderr: "" }) }, async (client) => {
         const res = await client.callTool({ name: "gws_command", arguments: c.args });
         const text = res.content[0].text;
         for (const m of c.must) assert.ok(text.includes(m), `${c.args.service} missing ${m} in ${text}`);
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
   });
 
@@ -2239,11 +2014,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       },
     ];
     for (const c of cases) {
-      const server = createServer({ runner: async () => ({ stdout: JSON.stringify(c.msg), stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try {
+      await withClient({ runner: async () => ({ stdout: JSON.stringify(c.msg), stderr: "" }) }, async (client) => {
         const t0 = performance.now();
         const res = await client.callTool({
           name: "gws_command",
@@ -2254,10 +2025,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         assert.ok(elapsedMs < c.maxMs, `${c.name} took too long: ${elapsedMs.toFixed(1)}ms (limit ${c.maxMs}ms)`);
         for (const m of c.must) assert.ok(text.includes(m), `${c.name}: missing ${m}`);
         for (const m of c.mustNot) assert.ok(!text.includes(m), `${c.name}: unexpectedly had ${m}`);
-      } finally {
-        await client.close();
-        await server.close();
-      }
+      });
     }
   });
 
@@ -2278,24 +2046,13 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
 
   it("should report the version of package.json", async () => {
     const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    const server = createServer();
-    const client = new Client({ name: "test-client", version: "0.0.0" }, { capabilities: {} });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    try {
+    await withClient(undefined, async (client) => {
       assert.equal(client.getServerVersion()?.version, version);
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    }, "0.0.0");
   });
 
   it("should return isError when a runner rejects with null", async () => {
-    const server = createServer({ runner: async () => { throw null; } });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    try {
+    await withClient({ runner: async () => { throw null; } }, async (client) => {
       const single = await client.callTool({
         name: "gws_auth_status",
         arguments: {},
@@ -2315,20 +2072,14 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       });
       assert.equal(batch.isError, true);
       assert.ok(batch.content[0].text.includes("[item 0] ERROR: null"));
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   it("should withhold Gmail raw mail (clean, malformed, nested) in compact, raw, and gws_result", async () => {
     const callG = async (stdout, args) => {
-      const server = createServer({ runner: async () => ({ stdout, stderr: "" }) });
-      const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await Promise.all([server.connect(st), client.connect(ct)]);
-      try { return (await client.callTool({ name: "gws_command", arguments: args })).content[0].text; }
-      finally { await Promise.all([client.close(), server.close()]); }
+      return withClient({ runner: async () => ({ stdout, stderr: "" }) }, async (client) => {
+        return (await client.callTool({ name: "gws_command", arguments: args })).content[0].text;
+      });
     };
     const cleanRaw = Buffer.from("From: a@example.com\r\nSubject: Lunch\r\n\r\nSee you at noon.").toString("base64url");
     const malRaw = "!!!not-base64!!!";
@@ -2337,17 +2088,13 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     assert.ok(!compact.includes(cleanRaw) && compact.includes("withheld") && compact.includes('"threadId":"t1"'));
     const idMatch = /gws_result id="([^"]+)"/.exec(compact);
     assert.ok(idMatch, `expected gws_result id in ${compact}`);
-    const server = createServer({ runner: async () => ({ stdout: JSON.stringify({ kind: "gmail#message", etag: "e".repeat(120), id: "m1", threadId: "t1", raw: cleanRaw }), stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: JSON.stringify({ kind: "gmail#message", etag: "e".repeat(120), id: "m1", threadId: "t1", raw: cleanRaw }), stderr: "" }) }, async (client) => {
       const res = (await client.callTool({ name: "gws_command", arguments: getRaw })).content[0].text;
       const cid = /gws_result id="([^"]+)"/.exec(res)?.[1];
       assert.ok(cid);
       const cached = (await client.callTool({ name: "gws_result", arguments: { id: cid, limit: 4000 } })).content[0].text;
       assert.ok(!cached.includes(cleanRaw) && cached.includes('"withheld":true'));
-    } finally { await Promise.all([client.close(), server.close()]); }
+    });
 
     const rawOut = JSON.parse(await callG(JSON.stringify({ id: "m1", threadId: "t1", raw: cleanRaw }), { ...getRaw, raw: true }));
     assert.equal(rawOut.raw, undefined);
@@ -2404,11 +2151,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
         ],
       },
     });
-    const server = createServer({ runner: async () => ({ stdout: msg, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: msg, stderr: "" }) }, async (client) => {
       const compactText = (await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-full" } } })).content[0].text;
       const compactJson = JSON.parse(compactText.slice(compactText.indexOf("\n") + 1));
       const raw = JSON.parse((await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-full" }, raw: true } })).content[0].text);
@@ -2431,9 +2174,7 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
       assert.equal(raw.payload.parts[12].body.data, cleanPlain);
       assert.equal(raw.payload.parts[13].body.data, apiB64);
       assert.equal(raw.payload.parts[14].body.data, cleanPdf);
-    } finally {
-      await Promise.all([client.close(), server.close()]);
-    }
+    });
   });
 
   it("should redact HTML Bearer tokens (incl. >512-char href, İ, and short lowercase), Proxy-Authorization, and short Basic creds", async () => {
@@ -2469,17 +2210,11 @@ describe("MCP Server Integration (InMemoryTransport)", () => {
     }
     assert.ok(!redactSensitiveInfo(JSON.stringify({ "proxy-authorization": "Basic Zm9v" })).includes("Zm9v"));
     const pMsg = JSON.stringify({ id: "m-px", payload: { headers: [{ name: "Proxy-Authorization", value: "Basic Zm9v" }], mimeType: "text/plain", body: { data: Buffer.from("clean").toString("base64url"), size: 5 } } });
-    const server = createServer({ runner: async () => ({ stdout: pMsg, stderr: "" }) });
-    const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities: {} });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-    try {
+    await withClient({ runner: async () => ({ stdout: pMsg, stderr: "" }) }, async (client) => {
       const rawText = (await client.callTool({ name: "gws_command", arguments: { service: "gmail", resource: "users", subResource: "messages", method: "get", params: { userId: "me", id: "m-px" }, raw: true } })).content[0].text;
       assert.ok(!rawText.includes("Zm9v"), `Proxy-Authorization leaked: ${rawText}`);
       assert.equal(JSON.parse(rawText).payload.headers[0].value, "[REDACTED_SENSITIVE_VALUE]");
-    } finally {
-      await Promise.all([client.close(), server.close()]);
-    }
+    });
     for (const clean of [
       "Upgrade to our basic plan or contact Basic auth support.",
       "Authorization: Basic Authentication.",
