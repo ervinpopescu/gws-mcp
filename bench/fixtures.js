@@ -331,4 +331,4 @@ export const files = Array.from({ length: 50 }, (_, n) => ({
   owners: [{ displayName: PEOPLE[n % 8], emailAddress: mail(PEOPLE[n % 8]), kind: "drive#user", me: false, permissionId: `1${hash(n).replace(/\D/g, "").slice(0, 19)}`, photoLink: `https://lh3.googleusercontent.com/a/${id(`photo${n}`, 60)}=s64` }],
   webViewLink: `https://docs.google.com/document/d/${id(`file${n}`, 33)}/edit?usp=drivesdk`,
 }));
-export { hash, id, mail, PEOPLE };
+export { hash };
