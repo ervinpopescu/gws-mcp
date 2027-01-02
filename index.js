@@ -1670,6 +1670,20 @@ function stripNoise(root) {
   const stack = [{ src: root, dst: outRoot, depth: 0 }];
   const seen = new WeakMap([[root, outRoot]]);
 
+  /**
+   * @param {object} node
+   * @param {number} depth
+   */
+  function cloneChild(node, depth) {
+    const existing = seen.get(node);
+    if (existing) return existing;
+    if (depth > MAX_COMPACT_DEPTH) return null;
+    const copy = cloneContainer(node);
+    seen.set(node, copy);
+    stack.push({ src: node, dst: copy, depth });
+    return copy;
+  }
+
   while (stack.length) {
     const frame = stack.pop();
     if (!frame) continue;
@@ -1679,17 +1693,9 @@ function stripNoise(root) {
       for (let i = 0; i < src.length; i += 1) {
         const v = src[i];
         if (v && typeof v === "object") {
-          if (seen.has(v)) {
-            dstArr[i] = seen.get(v);
-            continue;
-          }
-          if (depth + 1 > MAX_COMPACT_DEPTH) {
-            return { value: null, omitted: [], depthExceeded: true };
-          }
-          const copy = cloneContainer(v);
-          seen.set(v, copy);
+          const copy = cloneChild(v, depth + 1);
+          if (copy === null) return { value: null, omitted: [], depthExceeded: true };
           dstArr[i] = copy;
-          stack.push({ src: v, dst: copy, depth: depth + 1 });
         } else {
           dstArr[i] = v;
         }
@@ -1711,17 +1717,9 @@ function stripNoise(root) {
         continue;
       }
       if (typeof v === "object") {
-        if (seen.has(v)) {
-          dstObj[k] = seen.get(v);
-          continue;
-        }
-        if (depth + 1 > MAX_COMPACT_DEPTH) {
-          return { value: null, omitted: [], depthExceeded: true };
-        }
-        const copy = cloneContainer(v);
-        seen.set(v, copy);
+        const copy = cloneChild(v, depth + 1);
+        if (copy === null) return { value: null, omitted: [], depthExceeded: true };
         dstObj[k] = copy;
-        stack.push({ src: v, dst: copy, depth: depth + 1 });
       } else {
         dstObj[k] = v;
       }
